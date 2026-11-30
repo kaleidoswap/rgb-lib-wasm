@@ -1763,10 +1763,18 @@ impl Wallet {
 }
 
 impl Wallet {
+    /// Return the outputs no operation may use: the inputs of the operations that can still fail
+    /// (see [`Wallet::operation_reserved_outpoints`]) and the outputs reserved for pre-signed sales.
+    pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(false));
+        Ok(reserved)
+    }
+
     /// Return the inputs of the transfers that can still fail (Initiated, waiting for the
     /// counterparty or for the broadcast), and of the begun operations with no saved transfer,
     /// until they expire.
-    pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
+    pub(crate) fn operation_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
         let now = now().unix_timestamp();
         let waiting: HashMap<String, bool> = self
             .database
@@ -2865,7 +2873,11 @@ impl Wallet {
         Ok(psbt.to_string())
     }
 
-    fn _sign_psbt(&self, psbt: &mut Psbt, sign_options: Option<SignOptions>) -> Result<(), Error> {
+    pub(crate) fn _sign_psbt(
+        &self,
+        psbt: &mut Psbt,
+        sign_options: Option<SignOptions>,
+    ) -> Result<(), Error> {
         let sign_options = sign_options.unwrap_or_default();
         let [colored, vanilla] = &self.signers;
         self.bdk_wallet

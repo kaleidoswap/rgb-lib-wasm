@@ -587,6 +587,15 @@ pub struct InMemoryDb {
     next_pending_witness_script_idx: RefCell<i32>,
     backup_info: RefCell<Option<DbBackupInfo>>,
     next_backup_info_idx: RefCell<i32>,
+    /// Pre-signed sales (instant offers) this wallet listed
+    #[serde(default)]
+    presigned_offers: RefCell<Vec<crate::wallet::presigned::PresignedOffer>>,
+    /// Outputs reserved by the caller ("txid:vout"), besides those of open offers
+    #[serde(default)]
+    presigned_reserved: RefCell<Vec<String>>,
+    /// Recipient IDs of the witness receives of pre-signed purchases
+    #[serde(default)]
+    presigned_receives: RefCell<Vec<String>>,
 }
 
 impl InMemoryDb {
@@ -617,6 +626,9 @@ impl InMemoryDb {
             next_pending_witness_script_idx,
             backup_info,
             next_backup_info_idx,
+            presigned_offers,
+            presigned_reserved,
+            presigned_receives,
         } = saved;
         self.txos.replace(txos.into_inner());
         self.next_txo_idx.replace(next_txo_idx.into_inner());
@@ -655,6 +667,11 @@ impl InMemoryDb {
         self.backup_info.replace(backup_info.into_inner());
         self.next_backup_info_idx
             .replace(next_backup_info_idx.into_inner());
+        self.presigned_offers.replace(presigned_offers.into_inner());
+        self.presigned_reserved
+            .replace(presigned_reserved.into_inner());
+        self.presigned_receives
+            .replace(presigned_receives.into_inner());
     }
 
     pub fn new() -> Self {
@@ -683,7 +700,42 @@ impl InMemoryDb {
             next_pending_witness_script_idx: RefCell::new(1),
             backup_info: RefCell::new(None),
             next_backup_info_idx: RefCell::new(1),
+            presigned_offers: RefCell::new(Vec::new()),
+            presigned_reserved: RefCell::new(Vec::new()),
+            presigned_receives: RefCell::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn iter_presigned_offers(&self) -> Vec<crate::wallet::presigned::PresignedOffer> {
+        self.presigned_offers.borrow().clone()
+    }
+
+    /// Insert the offer, or replace the one of the same seller outpoint.
+    pub(crate) fn upsert_presigned_offer(&self, offer: crate::wallet::presigned::PresignedOffer) {
+        let mut offers = self.presigned_offers.borrow_mut();
+        match offers
+            .iter_mut()
+            .find(|o| o.seller_outpoint == offer.seller_outpoint)
+        {
+            Some(existing) => *existing = offer,
+            None => offers.push(offer),
+        }
+    }
+
+    pub(crate) fn presigned_reserved(&self) -> Vec<String> {
+        self.presigned_reserved.borrow().clone()
+    }
+
+    pub(crate) fn set_presigned_reserved(&self, outpoints: Vec<String>) {
+        self.presigned_reserved.replace(outpoints);
+    }
+
+    pub(crate) fn presigned_receives(&self) -> Vec<String> {
+        self.presigned_receives.borrow().clone()
+    }
+
+    pub(crate) fn set_presigned_receives(&self, recipient_ids: Vec<String>) {
+        self.presigned_receives.replace(recipient_ids);
     }
 
     pub(crate) fn set_asset(&self, a: DbAssetActMod) -> Result<i32, InternalError> {
