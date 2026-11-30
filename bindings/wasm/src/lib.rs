@@ -2237,6 +2237,8 @@ export interface PresignedOffer {
     psbt: string;
     /** Consignment of the template TX, base64 */
     consignment: string;
+    /** The asset's media files, base64 by hex SHA-256 digest (pass to presignedBuyBegin) */
+    media: Record<string, string>;
     /** UTC unix seconds */
     createdAt: number;
     status: PresignedOfferStatus;
@@ -2487,7 +2489,10 @@ impl WasmWallet {
     /// wallet's and unspent, consignment re-bound to the purchase TX valid for `assetId` and
     /// exactly `amount` on the seal) and build the purchase PSBT, paid from the vanilla coins at
     /// `feeRate`. `recipientId` is a witness receive of this wallet for that asset and amount.
-    /// `outputs` go after the seal (a market fee). Sign the PSBT, then call `presignedBuyEnd`.
+    /// `outputs` go after the seal (a market fee). `media`: the listing's media files, checked
+    /// against the asset's contract. The coins stay reserved until `presignedBuyEnd`, or
+    /// `abortPendingVanillaTx(txid)` when the user declines. Sign the PSBT, then call
+    /// `presignedBuyEnd`.
     #[wasm_bindgen(js_name = "presignedBuyBegin", unchecked_return_type = "PresignedBuy")]
     #[allow(clippy::too_many_arguments)]
     pub async fn presigned_buy_begin(
@@ -2500,6 +2505,7 @@ impl WasmWallet {
         recipient_id: String,
         fee_rate: u64,
         #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Record<string, string> | undefined")] media: JsValue,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let amount = js_to_amount(amount, "amount")?;
@@ -2509,6 +2515,13 @@ impl WasmWallet {
             } else {
                 serde_wasm_bindgen::from_value(outputs)
                     .map_err(|e| JsValue::from_str(&format!("Invalid outputs: {e}")))?
+            };
+        let media: std::collections::BTreeMap<String, String> =
+            if media.is_undefined() || media.is_null() {
+                Default::default()
+            } else {
+                serde_wasm_bindgen::from_value(media)
+                    .map_err(|e| JsValue::from_str(&format!("Invalid media: {e}")))?
             };
         let mut wallet = self.inner.borrow_mut();
         let buy = wallet
@@ -2521,6 +2534,7 @@ impl WasmWallet {
                 recipient_id,
                 fee_rate,
                 outputs,
+                media,
             )
             .await
             .map_err(js_err)?;

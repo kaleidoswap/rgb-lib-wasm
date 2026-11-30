@@ -11,9 +11,9 @@ use super::*;
 use crate::wallet::presigned::{
     PRESIGNED_SEAL_SATS, PRESIGNED_SEAL_VOUT, PRESIGNED_SELLER_INDEX, PresignedInput,
     PresignedOffer, PresignedOfferStatus, PresignedOutput, build_template, check_listable,
-    check_presigned_consignment, check_presigned_final, complete_presigned_consignment,
-    invalid_listing, parse_outpoint, presigned_buy_psbt, presigned_listing_info,
-    psbt_extract_tx_hex, refused,
+    check_presigned_consignment, check_presigned_final, check_presigned_media,
+    complete_presigned_consignment, invalid_listing, parse_outpoint, presigned_buy_psbt,
+    presigned_listing_info, psbt_extract_tx_hex, refused,
 };
 use bdk_wallet::bitcoin::{Sequence, Weight, consensus::encode::serialize_hex};
 
@@ -295,6 +295,7 @@ impl Wallet {
             created_at: now().unix_timestamp(),
             status: PresignedOfferStatus::Open,
             spending_txid: None,
+            media: self.presigned_asset_media(asset.media_idx)?,
         };
         self.database.upsert_presigned_offer(offer.clone());
         self.update_backup_info(false)?;
@@ -349,6 +350,9 @@ impl Wallet {
             };
             offer.spending_txid = Some(spender.to_string());
             self.mark_db_txo_spent(&op)?;
+            if sold {
+                self.record_presigned_sale(&offer, &op, &tx).await?;
+            }
             self.database.upsert_presigned_offer(offer.clone());
             info!(
                 self.logger,
@@ -360,6 +364,129 @@ impl Wallet {
             self.update_backup_info(false)?;
         }
         Ok(changed)
+    }
+
+    /// The media files the asset's contract names that this wallet holds, base64 by digest.
+    fn presigned_asset_media(
+        &self,
+        media_idx: Option<i32>,
+    ) -> Result<BTreeMap<String, String>, Error> {
+        let mut out = BTreeMap::new();
+        if let Some(idx) = media_idx
+            && let Some(media) = self.database.get_media(idx)?
+            && let Some(bytes) = self.media.get(&media.digest)
+        {
+            out.insert(media.digest, general_purpose::STANDARD.encode(bytes));
+        }
+        Ok(out)
+    }
+
+    /// Record a sale as an outgoing transfer of the asset, settled, so history shows it like a
+    /// send: its input is the sold output, its recipient the buyer's seal, its consignment the
+    /// listing's re-bound to the purchase TX. The buyer's coins become known to BDK so the
+    /// purchase TX has a fee in the TX list.
+    async fn record_presigned_sale(
+        &mut self,
+        offer: &PresignedOffer,
+        op: &Outpoint,
+        tx: &BdkTransaction,
+    ) -> Result<(), Error> {
+        let txid = tx.compute_txid().to_string();
+        if self._get_outgoing_batch_transfer(&txid)?.is_some() {
+            return Ok(());
+        }
+        for txin in &tx.input {
+            let prev = txin.previous_output;
+            if prev == OutPoint::from(op.clone()) {
+                continue;
+            }
+            if let Some((prev_tx, _, _)) = self.indexer().get_tx_with_status(&prev.txid).await?
+                && let Some(txout) = prev_tx.output.get(prev.vout as usize)
+            {
+                self.bdk_wallet.insert_txout(prev, txout.clone());
+            }
+        }
+        self.bdk_wallet.persist(&mut self.bdk_database)?;
+        self.save_presigned_sale_transfer(offer, op, tx)
+    }
+
+    /// The DB rows of [`Wallet::record_presigned_sale`].
+    pub(crate) fn save_presigned_sale_transfer(
+        &mut self,
+        offer: &PresignedOffer,
+        op: &Outpoint,
+        tx: &BdkTransaction,
+    ) -> Result<(), Error> {
+        let txid = tx.compute_txid().to_string();
+        // the buyer chose the seal: only a valid taproot output names a recipient
+        let Some(seal_script) = tx
+            .output
+            .get(PRESIGNED_SEAL_VOUT as usize)
+            .map(|o| o.script_pubkey.clone())
+            .filter(|s| {
+                s.is_p2tr()
+                    && bdk_wallet::bitcoin::key::XOnlyPublicKey::from_slice(&s.as_bytes()[2..34])
+                        .is_ok()
+            })
+        else {
+            warn!(
+                self.logger,
+                "Sale {txid} has no valid taproot seal: no transfer recorded"
+            );
+            return Ok(());
+        };
+        let now = now().unix_timestamp();
+        let batch_transfer_idx = self.database.set_batch_transfer(DbBatchTransferActMod {
+            txid: ActiveValue::Set(Some(txid.clone())),
+            status: ActiveValue::Set(TransferStatus::Settled),
+            created_at: ActiveValue::Set(now),
+            updated_at: ActiveValue::Set(now),
+            min_confirmations: ActiveValue::Set(1),
+            ..Default::default()
+        })?;
+        let asset_transfer_idx = self.database.set_asset_transfer(DbAssetTransferActMod {
+            user_driven: ActiveValue::Set(true),
+            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
+            asset_id: ActiveValue::Set(Some(offer.asset_id.clone())),
+            ..Default::default()
+        })?;
+        if let Some(txo) = self.database.get_txo(op)? {
+            self.database.set_coloring(DbColoringActMod {
+                txo_idx: ActiveValue::Set(txo.idx),
+                asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                r#type: ActiveValue::Set(ColoringType::Input),
+                assignment: ActiveValue::Set(Assignment::Fungible(offer.amount)),
+                ..Default::default()
+            })?;
+        }
+        self.database.set_transfer(DbTransferActMod {
+            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+            requested_assignment: ActiveValue::Set(Some(Assignment::Fungible(offer.amount))),
+            incoming: ActiveValue::Set(false),
+            recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Witness {
+                vout: Some(PRESIGNED_SEAL_VOUT),
+            })),
+            recipient_id: ActiveValue::Set(Some(recipient_id_from_script_buf(
+                seal_script,
+                self.bitcoin_network(),
+            ))),
+            ack: ActiveValue::Set(Some(true)),
+            ..Default::default()
+        })?;
+        if let Ok(consignment) = general_purpose::STANDARD.decode(&offer.consignment)
+            && let Ok(completed) = complete_presigned_consignment(
+                &consignment,
+                &offer.template_txid,
+                &serialize_hex(tx),
+            )
+        {
+            self.transfer_artifacts
+                .entry(txid)
+                .or_default()
+                .consignment_bytes
+                .insert(offer.asset_id.clone(), completed);
+        }
+        Ok(())
     }
 
     fn mark_db_txo_spent(&self, op: &Outpoint) -> Result<(), Error> {
@@ -605,6 +732,7 @@ impl Wallet {
         recipient_id: String,
         fee_rate: u64,
         outputs: Vec<PresignedOutput>,
+        media: BTreeMap<String, String>,
     ) -> Result<PresignedBuy, Error> {
         let cp = self.checkpoint("presigned_buy_begin");
         let res = self
@@ -617,6 +745,7 @@ impl Wallet {
                 recipient_id,
                 fee_rate,
                 outputs,
+                media,
             )
             .await;
         self.commit(cp, res, |_| false).await
@@ -633,6 +762,7 @@ impl Wallet {
         recipient_id: String,
         fee_rate: u64,
         outputs: Vec<PresignedOutput>,
+        media: BTreeMap<String, String>,
     ) -> Result<PresignedBuy, Error> {
         info!(self.logger, "Buying a pre-signed listing (begin)...");
         self.check_online(online)?;
@@ -775,11 +905,36 @@ impl Wallet {
             .filter(|o| self.bdk_wallet.is_mine(o.script_pubkey.clone()))
             .map(|o| o.value.to_sat())
             .sum();
+        // the listing's media files, checked against the digests the asset's contract names
+        let expected: BTreeSet<String> = self
+            .database
+            .check_asset_exists(asset_id.clone())?
+            .media_idx
+            .map(|idx| self.database.get_media(idx))
+            .transpose()?
+            .flatten()
+            .map(|m| m.digest)
+            .into_iter()
+            .collect();
+        for (digest, bytes) in check_presigned_media(&media, &expected)? {
+            self.media.insert(digest, bytes);
+        }
+
         if !self.is_presigned_receive(&recipient_id) {
             let mut receives = self.database.presigned_receives();
             receives.push(recipient_id);
             self.database.set_presigned_receives(receives);
         }
+        // the seller's output known to BDK: the purchase has a fee, also in the TX list
+        let seller_txout = psbt.inputs[PRESIGNED_SELLER_INDEX]
+            .witness_utxo
+            .clone()
+            .ok_or(InternalError::Unexpected)?;
+        self.bdk_wallet.insert_txout(seller_op, seller_txout);
+        self.bdk_wallet.persist(&mut self.bdk_database)?;
+        // the buyer's coins stay reserved until the purchase ends or is aborted
+        // (`abort_pending_vanilla_tx`), like the inputs of any begun vanilla operation
+        self._record_vanilla_begin(&psbt, WalletTransactionType::PresignedPurchase)?;
         info!(self.logger, "Buy pre-signed listing (begin) completed");
         Ok(PresignedBuy {
             txid: psbt.unsigned_tx.compute_txid().to_string(),
@@ -810,8 +965,35 @@ impl Wallet {
         let tx_hex = psbt_extract_tx_hex(&signed_psbt)?;
         check_presigned_final(&template, &tx_hex, &seal.to_hex_string())?;
         let completed = complete_presigned_consignment(&consignment, &info.template_txid, &tx_hex)?;
-        self.accept_presigned_receive(online, recipient_id, completed, broadcast)
-            .await
+        let txid = Psbt::from_str(signed_psbt.trim())?
+            .unsigned_tx
+            .compute_txid()
+            .to_string();
+        let res = self
+            .accept_presigned_receive(online, recipient_id, completed, broadcast)
+            .await;
+        // the reserved coins: released when the purchase fails, spent by it otherwise
+        let refused = res
+            .as_ref()
+            .is_ok_and(|r| r.status == TransferStatus::Failed);
+        if let Some(row) = self.database.get_wallet_transaction_by_txid(&txid)?
+            && row.status == TransferStatus::Initiated
+            && res.is_ok()
+        {
+            if refused {
+                self.database.del_wallet_transaction(row.idx)?;
+            } else {
+                self.database
+                    .update_wallet_transaction(DbWalletTransactionActMod {
+                        idx: ActiveValue::Set(row.idx),
+                        status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                        ..Default::default()
+                    })?;
+            }
+            self.update_backup_info(false)?;
+            self.flush().await?;
+        }
+        res
     }
 
     /// The seal script of the witness receive `recipient_id` of this wallet, which must wait for
@@ -905,4 +1087,224 @@ fn check_presigned_final_unsigned(
         .clone()
         .ok_or_else(|| invalid_listing("the seller's input is not signed"))?;
     check_presigned_final(template, &serialize_hex(&tx), &seal.to_hex_string()).map(|_| ())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::keys::generate_keys;
+    use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
+    use crate::wallet::presigned::tests::{listing, p2tr};
+    use bdk_wallet::bitcoin::{
+        Amount as BtcAmount, Witness, absolute::LockTime, transaction::Version,
+    };
+
+    fn wallet() -> Wallet {
+        make_test_wallet_with_keys(generate_keys(
+            BitcoinNetwork::Regtest,
+            WitnessVersion::Taproot,
+        ))
+    }
+
+    /// A vanilla coin of `sats` for `wallet`, known to BDK.
+    fn fund(wallet: &mut Wallet, sats: u64, tag: u8) -> (OutPoint, TxOut) {
+        let script = wallet
+            ._get_new_address(KeychainKind::Internal)
+            .unwrap()
+            .script_pubkey();
+        let txout = TxOut {
+            value: BtcAmount::from_sat(sats),
+            script_pubkey: script,
+        };
+        let tx = BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![txout.clone()],
+        };
+        let op = OutPoint::new(tx.compute_txid(), 0);
+        wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
+        (op, txout)
+    }
+
+    #[test]
+    fn purchase_reserves_the_buyers_coins_until_aborted() {
+        let mut buyer = wallet();
+        let (coin, txout) = fund(&mut buyer, 50_000, 0x31);
+        let l = listing(300, 20_000, 0xd1);
+        let seal = buyer
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let change = PresignedOutput {
+            script: txout.script_pubkey.to_hex_string(),
+            sats: 50_000 + 1000 - 21_000 - PRESIGNED_SEAL_SATS - 400,
+        };
+        let psbt = Psbt::from_str(
+            &presigned_buy_psbt(
+                &l.template,
+                vec![PresignedInput {
+                    outpoint: coin.to_string(),
+                    sats: 50_000,
+                    script: txout.script_pubkey.to_hex_string(),
+                    tx: None,
+                }],
+                &seal.to_hex_string(),
+                vec![change],
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let seller_op = psbt.unsigned_tx.input[PRESIGNED_SELLER_INDEX].previous_output;
+        buyer
+            .bdk_wallet
+            .insert_txout(seller_op, l.seller_prev.clone());
+        buyer
+            ._record_vanilla_begin(&psbt, WalletTransactionType::PresignedPurchase)
+            .unwrap();
+        let txid = psbt.unsigned_tx.compute_txid().to_string();
+        // like any begun vanilla operation it reserves the TX inputs (the seller's is not this
+        // wallet's)
+        assert!(
+            buyer
+                .get_reserved_vanilla_outpoints()
+                .unwrap()
+                .contains(&coin)
+        );
+        let pending = buyer.list_pending_vanilla_txs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].txid, txid);
+        assert_eq!(pending[0].r#type, WalletTransactionType::PresignedPurchase);
+        // the fee counts the seller's output too
+        let row = buyer
+            .database
+            .get_wallet_transaction_by_txid(&txid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fee, 400);
+        buyer.abort_pending_vanilla_tx(txid).unwrap();
+        assert!(
+            !buyer
+                .get_reserved_vanilla_outpoints()
+                .unwrap()
+                .contains(&coin)
+        );
+    }
+
+    #[test]
+    fn a_tx_spending_another_wallets_output_does_not_break_the_tx_list() {
+        let mut buyer = wallet();
+        let (coin, txout) = fund(&mut buyer, 50_000, 0x32);
+        // the buyer's purchase spends the seller's output, unknown to the buyer's BDK
+        let mut tx = BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: coin,
+                    witness: Witness::from_slice(&[vec![1u8; 64]]),
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([0x77; 32]), 1),
+                    witness: Witness::from_slice(&[vec![2u8; 65]]),
+                    ..Default::default()
+                },
+            ],
+            output: vec![TxOut {
+                value: BtcAmount::from_sat(49_000),
+                script_pubkey: txout.script_pubkey.clone(),
+            }],
+        };
+        tx.output.push(TxOut {
+            value: BtcAmount::from_sat(1000),
+            script_pubkey: p2tr(0x44),
+        });
+        buyer.bdk_wallet.apply_unconfirmed_txs([(tx, 2)]);
+        let txs = block_on(buyer.list_transactions(None, true)).unwrap();
+        assert_eq!(txs.len(), 2);
+    }
+
+    #[test]
+    fn a_sale_is_recorded_as_a_settled_send() {
+        let mut seller = wallet();
+        let l = listing(300, 20_000, 0xd2);
+        let template = Psbt::from_str(&l.template).unwrap();
+        let op = Outpoint::from(template.unsigned_tx.input[PRESIGNED_SELLER_INDEX].previous_output);
+        seller
+            .database
+            .set_txo(DbTxoActMod {
+                txid: ActiveValue::Set(op.txid.clone()),
+                vout: ActiveValue::Set(op.vout),
+                btc_amount: ActiveValue::Set(s!("1000")),
+                spent: ActiveValue::Set(true),
+                exists: ActiveValue::Set(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut tx = template.unsigned_tx.clone();
+        // a seal whose key is not a valid point names no recipient: nothing is recorded
+        tx.output[PRESIGNED_SEAL_VOUT as usize].script_pubkey = p2tr(0x55);
+        let buyer_seal = wallet()
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let offer = PresignedOffer {
+            seller_outpoint: op.to_string(),
+            asset_id: l.asset_id.clone(),
+            amount: 300,
+            price_sats: 20_000,
+            seller_sats: 1000,
+            payout_script: l.payout.to_hex_string(),
+            payout_sats: 21_000,
+            template_txid: template.unsigned_tx.compute_txid().to_string(),
+            psbt: l.template.clone(),
+            consignment: general_purpose::STANDARD.encode(&l.consignment),
+            created_at: 1,
+            status: PresignedOfferStatus::Sold,
+            spending_txid: Some(tx.compute_txid().to_string()),
+            media: BTreeMap::new(),
+        };
+        seller
+            .save_presigned_sale_transfer(&offer, &op, &tx)
+            .unwrap();
+        assert!(
+            seller
+                .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+                .unwrap()
+                .is_empty()
+        );
+        tx.output[PRESIGNED_SEAL_VOUT as usize].script_pubkey = buyer_seal;
+        let offer = PresignedOffer {
+            spending_txid: Some(tx.compute_txid().to_string()),
+            ..offer
+        };
+        seller
+            .save_presigned_sale_transfer(&offer, &op, &tx)
+            .unwrap();
+        let transfers = seller
+            .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+            .unwrap();
+        assert_eq!(transfers.len(), 1);
+        let t = &transfers[0];
+        assert_eq!(t.kind, TransferKind::Send);
+        assert_eq!(t.status, TransferStatus::Settled);
+        assert_eq!(
+            t.txid.as_deref(),
+            Some(tx.compute_txid().to_string().as_str())
+        );
+        assert_eq!(t.requested_assignment, Some(Assignment::Fungible(300)));
+        // its consignment is the listing's, re-bound to the purchase TX
+        let bytes = seller.get_consignment(t.idx).unwrap().unwrap();
+        let c = RgbTransfer::load(&bytes[..]).unwrap();
+        assert!(
+            c.bundles
+                .iter()
+                .any(|b| b.tx.compute_txid() == tx.compute_txid())
+        );
+    }
 }
