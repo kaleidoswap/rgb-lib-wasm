@@ -1957,6 +1957,18 @@ export interface PresignedConsignmentInfo {
     warnings: string[];
 }
 
+/** The buyer's unsigned purchase, from presignedBuyBegin. */
+export interface PresignedBuy {
+    /** Unsigned PSBT (base64): sign it, then call presignedBuyEnd */
+    psbt: string;
+    txid: string;
+    priceSats: number | bigint;
+    payoutScript: string;
+    feeSats: number | bigint;
+    /** This wallet's inputs minus its outputs (seal, change) */
+    netSpendSats: number | bigint;
+}
+
 /** What acceptPresignedReceive did. */
 export interface PresignedReceive {
     batchTransferIdx: number;
@@ -2144,6 +2156,82 @@ impl WasmWallet {
             .check_presigned_listing(psbt)
             .map_err(js_err)?;
         to_js(&info)
+    }
+
+    /// Begin buying a pre-signed listing: run the buyer's checks (listing, seller output not this
+    /// wallet's and unspent, consignment re-bound to the purchase TX valid for `assetId` and
+    /// exactly `amount` on the seal) and build the purchase PSBT, paid from the vanilla coins at
+    /// `feeRate`. `recipientId` is a witness receive of this wallet for that asset and amount.
+    /// `outputs` go after the seal (a market fee). Sign the PSBT, then call `presignedBuyEnd`.
+    #[wasm_bindgen(js_name = "presignedBuyBegin", unchecked_return_type = "PresignedBuy")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn presigned_buy_begin(
+        &self,
+        online: JsValue,
+        template: String,
+        consignment: Vec<u8>,
+        asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+        recipient_id: String,
+        fee_rate: u64,
+        #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let amount = js_to_amount(amount, "amount")?;
+        let outputs: Vec<rgb_lib_wasm::wallet::presigned::PresignedOutput> =
+            if outputs.is_undefined() || outputs.is_null() {
+                vec![]
+            } else {
+                serde_wasm_bindgen::from_value(outputs)
+                    .map_err(|e| JsValue::from_str(&format!("Invalid outputs: {e}")))?
+            };
+        let mut wallet = self.inner.borrow_mut();
+        let buy = wallet
+            .presigned_buy_begin(
+                online,
+                template,
+                consignment,
+                asset_id,
+                amount,
+                recipient_id,
+                fee_rate,
+                outputs,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&buy)
+    }
+
+    /// End buying a pre-signed listing: check the signed PSBT against the listing, re-bind the
+    /// consignment to its TX and accept it like `acceptPresignedReceive` (validated, saved, then
+    /// broadcast with `broadcast`).
+    #[wasm_bindgen(
+        js_name = "presignedBuyEnd",
+        unchecked_return_type = "PresignedReceive"
+    )]
+    pub async fn presigned_buy_end(
+        &self,
+        online: JsValue,
+        signed_psbt: String,
+        template: String,
+        consignment: Vec<u8>,
+        recipient_id: String,
+        broadcast: bool,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let res = wallet
+            .presigned_buy_end(
+                online,
+                signed_psbt,
+                template,
+                consignment,
+                recipient_id,
+                broadcast,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&res)
     }
 
     /// Accept the consignment of a pre-signed purchase (the listing's, re-bound to the signed
