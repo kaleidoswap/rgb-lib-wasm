@@ -4,8 +4,8 @@
 //! parent module. See [`crate::wallet::presigned`] for the transaction layout.
 //!
 //! Parts of this module are ported from the Masked Wallet engine patch (`engine/masked-b5.patch`
-//! in <https://github.com/buildOrDie/masked-wallet>), Copyright (c) buildOrDie, released under the
-//! MIT License (Copyright (c) 2026 MASKED contributors). See the NOTICE file.
+//! in <https://github.com/buildOrDie/masked-wallet> by buildOrDie), Copyright (c) 2026 MASKED
+//! contributors, released under the MIT License. See the NOTICE file.
 
 use super::*;
 use crate::wallet::presigned::{

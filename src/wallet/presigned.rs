@@ -21,8 +21,8 @@
 //! template transaction: the buyer re-binds it to the final one, whose txid differs.
 //!
 //! Parts of this module are ported from the Masked Wallet engine patch (`engine/masked-b5.patch`
-//! in <https://github.com/buildOrDie/masked-wallet>), Copyright (c) buildOrDie, released under the
-//! MIT License (Copyright (c) 2026 MASKED contributors). See the NOTICE file.
+//! in <https://github.com/buildOrDie/masked-wallet> by buildOrDie), Copyright (c) 2026 MASKED
+//! contributors, released under the MIT License. See the NOTICE file.
 
 use super::*;
 
@@ -570,6 +570,25 @@ pub fn complete_presigned_consignment(
         .save(&mut out)
         .map_err(|e| invalid_listing(e.to_string()))?;
     Ok(out)
+}
+
+/// The unsigned TX of a PSBT, hex: what [`complete_presigned_consignment`] and
+/// [`check_presigned_consignment`] take before the buyer signs.
+pub fn psbt_unsigned_tx_hex(psbt: &str) -> Result<String, Error> {
+    Ok(serialize_hex(&Psbt::from_str(psbt.trim())?.unsigned_tx))
+}
+
+/// The signed TX of a PSBT whose inputs are all finalized, hex.
+pub fn psbt_extract_tx_hex(psbt: &str) -> Result<String, Error> {
+    let psbt = Psbt::from_str(psbt.trim())?;
+    if psbt
+        .inputs
+        .iter()
+        .any(|i| i.final_script_witness.is_none() && i.final_script_sig.is_none())
+    {
+        return Err(invalid_listing("an input of the PSBT is not signed"));
+    }
+    Ok(serialize_hex(&psbt.extract_tx_unchecked_fee_rate()))
 }
 
 /// The asset amount that the bundles of the TX `witness_id` assign to its output `vout`, and
