@@ -9,7 +9,10 @@ mod utils;
 use base64::{Engine as _, engine::general_purpose};
 use rgb_lib_wasm::bitcoin::{Address, Network};
 use rgb_lib_wasm::wallet::presigned::{PresignedOffer, PresignedOfferStatus};
-use rgb_lib_wasm::wallet::{DatabaseType, Online, SinglesigKeys, Wallet, WalletData};
+use rgb_lib_wasm::wallet::{
+    AssetFilter, DatabaseType, Online, SinglesigKeys, TransferKind, TransferScope, Wallet,
+    WalletData,
+};
 use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, TransferStatus, WitnessVersion};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -216,6 +219,7 @@ async fn test_presigned_sale_end_to_end() {
                 rid.clone(),
                 2,
                 vec![],
+                offer.media.clone(),
             )
             .await
             .is_err()
@@ -233,10 +237,16 @@ async fn test_presigned_sale_end_to_end() {
             rid.clone(),
             2,
             vec![],
+            offer.media.clone(),
         )
         .await
         .unwrap();
     assert_eq!(buy.price_sats, PRICE);
+    assert_eq!(
+        buyer.list_pending_vanilla_txs().unwrap().len(),
+        1,
+        "the coins are reserved"
+    );
     assert!(buy.net_spend_sats >= PRICE + buy.fee_sats);
     let signed = buyer.sign_psbt(buy.psbt.clone(), None).unwrap();
     let res = buyer
@@ -269,6 +279,35 @@ async fn test_presigned_sale_end_to_end() {
     assert_eq!(
         seller.get_asset_balance(asset_id.clone()).unwrap().settled,
         0
+    );
+    // the sale is in the seller's history as a settled send, and both TX lists read
+    let sale = seller
+        .list_transfers(AssetFilter::Id(asset_id.clone()), TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.txid.as_deref() == Some(buy.txid.as_str()))
+        .expect("the sale is recorded");
+    assert_eq!(sale.kind, TransferKind::Send);
+    assert_eq!(sale.status, TransferStatus::Settled);
+    assert!(seller.get_consignment(sale.idx).unwrap().is_some());
+    full_sync(&mut seller, &online).await;
+    assert!(
+        seller
+            .list_transactions(Some(online.clone()), true)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.txid == buy.txid)
+    );
+    // the buyer's coins are no longer reserved: the purchase spent them
+    assert!(buyer.list_pending_vanilla_txs().unwrap().is_empty());
+    assert!(
+        buyer
+            .list_transactions(Some(buyer_online.clone()), true)
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.txid == buy.txid && t.fee > 0)
     );
 
     // the bought tokens have a valid history for anyone else: the buyer sends some on
@@ -339,6 +378,7 @@ async fn test_presigned_sale_cancel_and_tamper() {
                 rid.clone(),
                 2,
                 vec![],
+                offer.media.clone(),
             )
             .await
             .is_err()
@@ -347,6 +387,28 @@ async fn test_presigned_sale_cancel_and_tamper() {
         transfer_of(&buyer, &rid).status,
         TransferStatus::WaitingCounterparty
     );
+
+    // a begun purchase the user declines: aborting it releases the coins
+    let consignment = general_purpose::STANDARD
+        .decode(&offer.consignment)
+        .unwrap();
+    let begun = buyer
+        .presigned_buy_begin(
+            buyer_online.clone(),
+            offer.psbt.clone(),
+            consignment,
+            asset_id.clone(),
+            AMOUNT,
+            rid.clone(),
+            2,
+            vec![],
+            offer.media.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(buyer.list_pending_vanilla_txs().unwrap().len(), 1);
+    buyer.abort_pending_vanilla_tx(begun.txid).unwrap();
+    assert!(buyer.list_pending_vanilla_txs().unwrap().is_empty());
 
     // reloads keep the offer and its reservation
     let (saved, _) = saved_wallet(&seller).await;
@@ -403,6 +465,7 @@ async fn test_presigned_sale_cancel_and_tamper() {
             rid,
             2,
             vec![],
+            offer.media.clone(),
         )
         .await
         .unwrap_err();

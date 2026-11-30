@@ -104,6 +104,10 @@ pub struct PresignedOffer {
     /// TXID of the TX that spent the seller's output, once confirmed
     #[serde(default)]
     pub spending_txid: Option<String>,
+    /// The asset's media files, base64 by hex SHA-256 digest: a buyer has no proxy to fetch
+    /// them from
+    #[serde(default)]
+    pub media: BTreeMap<String, String>,
 }
 
 /// What a pre-signed listing's template says, after its checks.
@@ -126,6 +130,33 @@ pub struct PresignedInfo {
     pub commitment_script: String,
     /// TXID of the template TX
     pub template_txid: String,
+}
+
+/// The media files of a listing (base64 by hex SHA-256 digest) that the asset's contract names
+/// in `expected`, checked against their digest. A file the contract does not name is refused.
+pub fn check_presigned_media(
+    media: &BTreeMap<String, String>,
+    expected: &BTreeSet<String>,
+) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let mut files = vec![];
+    for (digest, b64) in media {
+        let digest = digest.to_lowercase();
+        if !expected.contains(&digest) {
+            return Err(invalid_listing(format!(
+                "media file {digest} is not the asset's"
+            )));
+        }
+        let bytes = general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| invalid_listing("a media file is not base64"))?;
+        if hex::encode(sha256_digest(&bytes)) != digest {
+            return Err(invalid_listing(format!(
+                "media file {digest} does not match its digest"
+            )));
+        }
+        files.push((digest, bytes));
+    }
+    Ok(files)
 }
 
 /// A coin the buyer pays with.
@@ -1524,6 +1555,7 @@ pub(crate) mod tests {
             created_at: 1,
             status: PresignedOfferStatus::Open,
             spending_txid: None,
+            media: BTreeMap::new(),
         };
         wallet.database.upsert_presigned_offer(offer.clone());
         wallet.set_reserved_outpoints(vec![manual.clone()]).unwrap();
@@ -1694,6 +1726,31 @@ pub(crate) mod tests {
         );
         // nothing known on it
         assert!(check_listable(&asset, 10, &[], &one, &[]).is_err());
+    }
+
+    #[test]
+    fn listing_media_is_checked_against_the_contracts_digests() {
+        let bytes = b"a picture".to_vec();
+        let digest = hex::encode(sha256_digest(&bytes));
+        let expected = BTreeSet::from([digest.clone()]);
+        let good = BTreeMap::from([(digest.clone(), general_purpose::STANDARD.encode(&bytes))]);
+        assert_eq!(
+            check_presigned_media(&good, &expected).unwrap(),
+            vec![(digest.clone(), bytes)]
+        );
+        // no media is fine: the asset is taken without it
+        assert!(
+            check_presigned_media(&BTreeMap::new(), &expected)
+                .unwrap()
+                .is_empty()
+        );
+        // a file that is not the contract's
+        assert!(check_presigned_media(&good, &BTreeSet::new()).is_err());
+        // a file that does not match its digest
+        let wrong = BTreeMap::from([(digest.clone(), general_purpose::STANDARD.encode(b"other"))]);
+        assert!(check_presigned_media(&wrong, &expected).is_err());
+        let not_b64 = BTreeMap::from([(digest, s!("%%%"))]);
+        assert!(check_presigned_media(&not_b64, &expected).is_err());
     }
 
     #[test]
