@@ -11,6 +11,7 @@ pub(crate) mod offline;
 pub(crate) mod online;
 pub mod presigned;
 pub mod rust_only;
+pub mod swap;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod test_bfa;
 #[cfg(all(test, target_arch = "wasm32"))]

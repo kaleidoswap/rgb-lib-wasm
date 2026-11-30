@@ -2408,3 +2408,338 @@ mod tests {
         assert!(!o.allow_grinding);
     }
 }
+
+#[wasm_bindgen(typescript_custom_section)]
+const SWAP_TS: &'static str = r#"
+export type SwapSaleStage =
+    "Coloured" | "Published" | "Committed" | "Done" | "Cancelling" | "Cancelled";
+
+/** A sale of this wallet in an interactive swap (UniSat's "pure P2P" flow). */
+export interface SwapSale {
+    txid: string;
+    sealOutpoint: string;
+    assetId: string;
+    amount: number | bigint;
+    sealAmount: number | bigint;
+    priceSats: number | bigint;
+    payoutScript: string;
+    changeVout?: number;
+    recipientId: string;
+    /** Coloured PSBT, unsigned (base64) */
+    colouredPsbt: string;
+    /** The coloured PSBT with the seal input signed (base64), once published */
+    makerSignedPsbt?: string;
+    proxyTransferId?: string;
+    senderPublicKey?: string;
+    buyerPsbtHash?: string;
+    commitment?: string;
+    stage: SwapSaleStage;
+    createdAt: number;
+}
+
+/** The seller's commitment to one buyer PSBT. */
+export interface SwapCommit {
+    proxyTransferId: string;
+    txid: string;
+    buyerSignedPsbtHash: string;
+    commitment: string;
+    senderPublicKey: string;
+}
+
+/** What the held consignment of a swap receive delivers. */
+export interface SwapReceiveInfo {
+    recipientId: string;
+    txid: string;
+    assetId: string;
+    amount: number | bigint;
+    senderPublicKey: string;
+    proxyTransferId: string;
+}
+
+/** The buyer's draft, from swapBuyDraft. */
+export interface SwapDraft {
+    /** Draft PSBT (base64), for the seller */
+    psbt: string;
+    feeSats: number | bigint;
+    /** This wallet's inputs minus its outputs */
+    netSpendSats: number | bigint;
+}
+
+/** The buyer's signed PSBT, from swapBuySign: pass exactly these bytes on. */
+export interface SwapBuySigned {
+    /** base64 */
+    psbt: string;
+    txid: string;
+    /** SHA-256 (hex) of the PSBT's bytes */
+    hash: string;
+}
+
+/** A receive of this wallet held for an interactive swap. */
+export interface SwapBuy {
+    recipientId: string;
+    assetId?: string;
+    amount?: number | bigint;
+    priceSats?: number | bigint;
+    draftPsbt?: string;
+    txid?: string;
+    buyerPsbtHash?: string;
+    accepted: boolean;
+    received?: SwapReceiveInfo;
+    createdAt: number;
+}
+"#;
+
+/// Interactive swaps (UniSat's "pure P2P" flow, Masked's `p2p*` calls).
+#[wasm_bindgen]
+impl WasmWallet {
+    /// Seller: colour the buyer side's draft PSBT to send `amount` of the NIA asset `assetId` from
+    /// `sealOutpoint` to the buyer's blind `recipient` (a Recipient, as in sendBegin), the price
+    /// paid to `payoutScript` (hex, this wallet's). With `partial` the seal may hold more and the
+    /// rest goes to the draft's one other output of this wallet. Nothing is signed or sent.
+    #[wasm_bindgen(js_name = "swapSaleBegin", unchecked_return_type = "SwapSale")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn swap_sale_begin(
+        &self,
+        online: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Recipient")] recipient: JsValue,
+        asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+        draft_psbt: String,
+        seal_outpoint: String,
+        payout_script: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] price_sats: JsValue,
+        partial: bool,
+        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")]
+        expiration_timestamp: JsValue,
+        sender_transport_endpoint: String,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let recipient: Recipient = serde_wasm_bindgen::from_value(recipient)
+            .map_err(|e| JsValue::from_str(&format!("Invalid recipient: {e}")))?;
+        let amount = js_to_amount(amount, "amount")?;
+        let price_sats = js_to_amount(price_sats, "price")?;
+        let expiration_timestamp = js_to_amount(expiration_timestamp, "expiration")?;
+        let mut wallet = self.inner.borrow_mut();
+        let sale = wallet
+            .swap_sale_begin(
+                online,
+                recipient,
+                asset_id,
+                amount,
+                draft_psbt,
+                seal_outpoint,
+                payout_script,
+                price_sats,
+                partial,
+                min_confirmations,
+                expiration_timestamp,
+                sender_transport_endpoint,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&sale)
+    }
+
+    /// Seller: sign the seal input and post the consignment to the buyer's proxy. From now on the
+    /// buyer can complete the TX.
+    #[wasm_bindgen(js_name = "swapSalePublish", unchecked_return_type = "SwapSale")]
+    pub async fn swap_sale_publish(&self, online: JsValue, txid: String) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let sale = wallet
+            .swap_sale_publish(online, txid)
+            .await
+            .map_err(js_err)?;
+        to_js(&sale)
+    }
+
+    /// Seller: bind the buyer-signed PSBT (hex or base64), register the complete TX on the sender
+    /// proxy and sign the commitment. The same PSBT again gives the same commitment.
+    #[wasm_bindgen(js_name = "swapSaleCommit", unchecked_return_type = "SwapCommit")]
+    pub async fn swap_sale_commit(
+        &self,
+        online: JsValue,
+        txid: String,
+        buyer_signed_psbt: String,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let commit = wallet
+            .swap_sale_commit(online, txid, buyer_signed_psbt)
+            .await
+            .map_err(js_err)?;
+        to_js(&commit)
+    }
+
+    /// Seller: cancel a sale. A published one becomes "Cancelling": send its tokens to this
+    /// wallet to end it.
+    #[wasm_bindgen(js_name = "swapSaleCancel", unchecked_return_type = "SwapSale")]
+    pub async fn swap_sale_cancel(&self, online: JsValue, txid: String) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let sale = wallet.swap_sale_cancel(online, txid).await.map_err(js_err)?;
+        to_js(&sale)
+    }
+
+    /// Seller: settle the live sales against the chain. Returns those that changed.
+    #[wasm_bindgen(js_name = "syncSwapSales", unchecked_return_type = "SwapSale[]")]
+    pub async fn sync_swap_sales(&self, online: JsValue) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let changed = wallet.sync_swap_sales(online).await.map_err(js_err)?;
+        to_js(&changed)
+    }
+
+    #[wasm_bindgen(js_name = "listSwapSales", unchecked_return_type = "SwapSale[]")]
+    pub fn list_swap_sales(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.borrow().list_swap_sales())
+    }
+
+    #[wasm_bindgen(js_name = "getSwapSale", unchecked_return_type = "SwapSale | undefined")]
+    pub fn get_swap_sale(&self, txid: String) -> Result<JsValue, JsValue> {
+        match self.inner.borrow().get_swap_sale(txid) {
+            Some(s) => to_js(&s),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// Buyer: hold the ACK of a blind receive for a swap. Call it right after blindReceive.
+    #[wasm_bindgen(js_name = "swapBuyHold", unchecked_return_type = "SwapBuy")]
+    pub fn swap_buy_hold(&self, recipient_id: String) -> Result<JsValue, JsValue> {
+        let buy = self
+            .inner
+            .borrow()
+            .swap_buy_hold(recipient_id)
+            .map_err(js_err)?;
+        to_js(&buy)
+    }
+
+    /// Buyer: what the held consignment delivers, once a refresh validated it.
+    #[wasm_bindgen(
+        js_name = "swapReceiveInfo",
+        unchecked_return_type = "SwapReceiveInfo | undefined"
+    )]
+    pub fn swap_receive_info(&self, recipient_id: String) -> Result<JsValue, JsValue> {
+        match self
+            .inner
+            .borrow()
+            .swap_receive_info(recipient_id)
+            .map_err(js_err)?
+        {
+            Some(i) => to_js(&i),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// Buyer: check the seller's commitment; the next refresh ACKs the receive and broadcasts the
+    /// released TX.
+    #[wasm_bindgen(js_name = "swapBuyCommitCheck", unchecked_return_type = "SwapBuy")]
+    pub fn swap_buy_commit_check(
+        &self,
+        recipient_id: String,
+        commitment: String,
+    ) -> Result<JsValue, JsValue> {
+        let buy = self
+            .inner
+            .borrow()
+            .swap_buy_commit_check(recipient_id, commitment)
+            .map_err(js_err)?;
+        to_js(&buy)
+    }
+
+    /// Buyer: build the draft of a swap from this wallet's coins (they stay reserved): the
+    /// seller's seal at input 0, an empty OP_RETURN at output 0, the price to `payoutScript`,
+    /// `changeSats` back to the seal's script for a partial fill (0: none), this wallet's change.
+    #[wasm_bindgen(js_name = "swapBuyDraft", unchecked_return_type = "SwapDraft")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn swap_buy_draft(
+        &self,
+        online: JsValue,
+        recipient_id: String,
+        asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+        seal_outpoint: String,
+        payout_script: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] price_sats: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] change_sats: JsValue,
+        fee_rate: u64,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let amount = js_to_amount(amount, "amount")?;
+        let price_sats = js_to_amount(price_sats, "price")?;
+        let change_sats = js_to_amount(change_sats, "change")?;
+        let mut wallet = self.inner.borrow_mut();
+        let draft = wallet
+            .swap_buy_draft(
+                online,
+                recipient_id,
+                asset_id,
+                amount,
+                seal_outpoint,
+                payout_script,
+                price_sats,
+                change_sats,
+                fee_rate,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&draft)
+    }
+
+    /// Buyer: check the seller's coloured PSBT against the draft and the held consignment, sign
+    /// this wallet's inputs and bind the signed PSBT.
+    #[wasm_bindgen(js_name = "swapBuySign", unchecked_return_type = "SwapBuySigned")]
+    pub fn swap_buy_sign(
+        &self,
+        recipient_id: String,
+        coloured_psbt: String,
+    ) -> Result<JsValue, JsValue> {
+        let signed = self
+            .inner
+            .borrow_mut()
+            .swap_buy_sign(recipient_id, coloured_psbt)
+            .map_err(js_err)?;
+        to_js(&signed)
+    }
+
+    /// Buyer: leave a swap before signing (fails the receive, releases the coins).
+    #[wasm_bindgen(js_name = "swapBuyCancel")]
+    pub async fn swap_buy_cancel(&self, online: JsValue, recipient_id: String) -> Result<(), JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .swap_buy_cancel(online, recipient_id)
+            .await
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = "listSwapBuys", unchecked_return_type = "SwapBuy[]")]
+    pub fn list_swap_buys(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.borrow().list_swap_buys())
+    }
+}
+
+/// SHA-256 (hex) of a PSBT's bytes (hex or base64), as a swap commitment binds it.
+#[wasm_bindgen(js_name = "swapPsbtHash")]
+pub fn swap_psbt_hash(psbt: &str) -> Result<String, JsValue> {
+    rgb_lib_wasm::wallet::swap::swap_psbt_hash(psbt).map_err(js_err)
+}
+
+/// Check a swap commitment.
+#[wasm_bindgen(js_name = "verifySwapCommit")]
+pub fn verify_swap_commit(
+    sender_public_key: &str,
+    commitment: &str,
+    proxy_transfer_id: &str,
+    txid: &str,
+    buyer_signed_psbt_hash: &str,
+) -> bool {
+    rgb_lib_wasm::wallet::swap::verify_swap_commit(
+        sender_public_key,
+        commitment,
+        proxy_transfer_id,
+        txid,
+        buyer_signed_psbt_hash,
+    )
+}

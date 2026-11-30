@@ -1768,6 +1768,7 @@ impl Wallet {
     pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
         let mut reserved = self.operation_reserved_outpoints()?;
         reserved.extend(self.presigned_reserved_outpoints(false));
+        reserved.extend(self.swap_reserved_outpoints(false));
         Ok(reserved)
     }
 

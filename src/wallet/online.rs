@@ -5,7 +5,9 @@
 use super::*;
 
 mod presigned_sale;
+mod swap;
 pub use presigned_sale::{PresignedBuy, PresignedReceive};
+pub use swap::{SwapBuySigned, SwapDraft};
 
 const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSchema::Ifa];
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
@@ -3188,6 +3190,7 @@ impl Wallet {
         // `get_available_allocations`)
         let mut reserved = self.operation_reserved_outpoints()?;
         reserved.extend(self.presigned_reserved_outpoints(true));
+        reserved.extend(self.swap_reserved_outpoints(true));
         unspents.retain(|u| !reserved.contains(&u.utxo.outpoint()));
 
         let input_unspents = self.get_input_unspents(&unspents)?;
@@ -3701,11 +3704,11 @@ impl Wallet {
             if internal_unspents_outpoints.contains(&(txid.clone(), vout)) {
                 continue;
             }
-            let mut db_txo: DbTxoActMod = self
-                .database
-                .get_txo(&Outpoint { txid, vout })?
-                .expect("outpoint should be in the DB")
-                .into();
+            // a swap TX also spends the counterparty's outputs
+            let Some(txo) = self.database.get_txo(&Outpoint { txid, vout })? else {
+                continue;
+            };
+            let mut db_txo: DbTxoActMod = txo.into();
             db_txo.spent = ActiveValue::Set(true);
             self.database.update_txo(db_txo)?;
         }
@@ -5080,6 +5083,21 @@ impl Wallet {
             .map_err(|e| Error::Internal {
                 details: e.to_string(),
             })?;
+        // a swap's TX must be the one this wallet signed. A seller may register it before the
+        // buyer signed (UniSat does): the market then broadcasts the complete one
+        if let Some(buy) = self.get_swap_buy(recipient_id) {
+            if buy.txid.as_deref() != Some(tx.compute_txid().to_string().as_str()) {
+                return Err(crate::wallet::swap::swap_refused(
+                    "the released TX is not the swap this wallet signed",
+                ));
+            }
+            self.received_signed_txs
+                .insert(recipient_id.to_string(), tx_bytes);
+            if let Err(e) = self._broadcast_tx(tx).await {
+                warn!(self.logger, "Swap TX not broadcast by this wallet: {e}");
+            }
+            return Ok(());
+        }
         self.received_signed_txs
             .insert(recipient_id.to_string(), tx_bytes);
         self._broadcast_tx(tx).await?;
@@ -5449,6 +5467,76 @@ impl Wallet {
         ))
     }
 
+    /// For a receive held for a swap and not accepted yet: record what its validated consignment
+    /// delivers and don't ACK (`Some(None)`), or move it on if the swap TX is out anyway, as the
+    /// market can broadcast it once both sides signed (`Some(Some(_))`). `None` for any other
+    /// receive.
+    async fn hold_swap_receive(
+        &mut self,
+        batch_transfer: &DbBatchTransfer,
+        transfer: &DbTransfer,
+        updated_batch_transfer: &mut DbBatchTransferActMod,
+        data: &ProxyReceiveData,
+    ) -> Result<Option<Option<DbBatchTransfer>>, Error> {
+        let Some(recipient_id) = transfer.recipient_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(mut buy) = self.get_swap_buy(recipient_id) else {
+            return Ok(None);
+        };
+        if buy.accepted {
+            return Ok(None);
+        }
+        let txid = match &updated_batch_transfer.txid {
+            ActiveValue::Set(Some(t)) => Some(t.clone()),
+            _ => batch_transfer.txid.clone(),
+        }
+        .ok_or(InternalError::Unexpected)?;
+        if buy.received.as_ref().map(|r| r.txid.as_str()) != Some(txid.as_str()) {
+            let asset_transfer = self
+                .database
+                .iter_asset_transfers()?
+                .into_iter()
+                .find(|a| a.idx == transfer.asset_transfer_idx)
+                .ok_or(InternalError::Unexpected)?;
+            let amount = self
+                .database
+                .iter_colorings()?
+                .into_iter()
+                .filter(|c| {
+                    c.asset_transfer_idx == asset_transfer.idx && c.r#type == ColoringType::Receive
+                })
+                .map(|c| match c.assignment {
+                    Assignment::Fungible(a) => a,
+                    _ => 0,
+                })
+                .sum();
+            buy.received = Some(crate::wallet::swap::SwapReceiveInfo {
+                recipient_id: recipient_id.to_string(),
+                txid: txid.clone(),
+                asset_id: asset_transfer.asset_id.clone().unwrap_or_default(),
+                amount,
+                sender_public_key: data.sender_pubkey.clone(),
+                proxy_transfer_id: data.transfer_id.clone(),
+            });
+            self.database.upsert_swap_buy(buy.clone());
+            self.update_backup_info(false)?;
+        }
+        // the swap went out without this wallet's ACK
+        if buy.txid.as_deref() == Some(txid.as_str())
+            && self.indexer().get_tx_confirmations(&txid).await?.is_some()
+        {
+            info!(self.logger, "Swap TX found on-chain before this wallet's ACK");
+            updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
+            return Ok(Some(Some(
+                self.database
+                    .update_batch_transfer(updated_batch_transfer)?,
+            )));
+        }
+        debug!(self.logger, "Holding the ACK of a swap receive");
+        Ok(Some(None))
+    }
+
     /// ACK a received consignment. A mint gets no ACK: wait for its broadcast.
     #[allow(clippy::too_many_arguments)]
     async fn _ack_received_consignment(
@@ -5475,6 +5563,12 @@ impl Wallet {
         #[cfg(test)]
         if MOCK_ACK_PENDING.take() {
             return Ok(None);
+        }
+        if let Some(held) = self
+            .hold_swap_receive(batch_transfer, transfer, updated_batch_transfer, data)
+            .await?
+        {
+            return Ok(held);
         }
 
         // the sender proxy retention grace is how long after the operation expiration a released

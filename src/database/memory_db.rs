@@ -596,6 +596,12 @@ pub struct InMemoryDb {
     /// Recipient IDs of the witness receives of pre-signed purchases
     #[serde(default)]
     presigned_receives: RefCell<Vec<String>>,
+    /// Sales of this wallet in interactive swaps
+    #[serde(default)]
+    swap_sales: RefCell<Vec<crate::wallet::swap::SwapSale>>,
+    /// Held receives of this wallet in interactive swaps
+    #[serde(default)]
+    swap_buys: RefCell<Vec<crate::wallet::swap::SwapBuy>>,
 }
 
 impl InMemoryDb {
@@ -629,6 +635,8 @@ impl InMemoryDb {
             presigned_offers,
             presigned_reserved,
             presigned_receives,
+            swap_sales,
+            swap_buys,
         } = saved;
         self.txos.replace(txos.into_inner());
         self.next_txo_idx.replace(next_txo_idx.into_inner());
@@ -672,6 +680,8 @@ impl InMemoryDb {
             .replace(presigned_reserved.into_inner());
         self.presigned_receives
             .replace(presigned_receives.into_inner());
+        self.swap_sales.replace(swap_sales.into_inner());
+        self.swap_buys.replace(swap_buys.into_inner());
     }
 
     pub fn new() -> Self {
@@ -703,6 +713,43 @@ impl InMemoryDb {
             presigned_offers: RefCell::new(Vec::new()),
             presigned_reserved: RefCell::new(Vec::new()),
             presigned_receives: RefCell::new(Vec::new()),
+            swap_sales: RefCell::new(Vec::new()),
+            swap_buys: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn iter_swap_sales(&self) -> Vec<crate::wallet::swap::SwapSale> {
+        self.swap_sales.borrow().clone()
+    }
+
+    /// Insert the sale, or replace the one with the same TXID.
+    pub(crate) fn upsert_swap_sale(&self, sale: crate::wallet::swap::SwapSale) {
+        let mut sales = self.swap_sales.borrow_mut();
+        match sales.iter_mut().find(|s| s.txid == sale.txid) {
+            Some(existing) => *existing = sale,
+            None => sales.push(sale),
+        }
+    }
+
+    pub(crate) fn iter_swap_buys(&self) -> Vec<crate::wallet::swap::SwapBuy> {
+        self.swap_buys.borrow().clone()
+    }
+
+    pub(crate) fn remove_swap_buy(&self, recipient_id: &str) {
+        self.swap_buys
+            .borrow_mut()
+            .retain(|b| b.recipient_id != recipient_id);
+    }
+
+    /// Insert the held receive, or replace the one with the same recipient ID.
+    pub(crate) fn upsert_swap_buy(&self, buy: crate::wallet::swap::SwapBuy) {
+        let mut buys = self.swap_buys.borrow_mut();
+        match buys
+            .iter_mut()
+            .find(|b| b.recipient_id == buy.recipient_id)
+        {
+            Some(existing) => *existing = buy,
+            None => buys.push(buy),
         }
     }
 

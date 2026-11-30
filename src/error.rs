@@ -687,6 +687,13 @@ pub enum Error {
         details: String,
     },
 
+    /// An interactive swap step was refused: a check failed or the step is out of order
+    #[error("Swap refused: {details}")]
+    SwapRefused {
+        /// Error details
+        details: String,
+    },
+
     /// Error contacting the RGB proxy
     #[error("Proxy error: {details}")]
     Proxy {
