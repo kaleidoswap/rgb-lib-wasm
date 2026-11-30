@@ -13200,6 +13200,7 @@ pub(crate) mod send_end_tests {
                 }
                 WalletTransactionType::SendBtc => w.send_btc_end(online, psbt).await.map(|_| ()),
                 WalletTransactionType::Drain => w.drain_to_end(online, psbt).await.map(|_| ()),
+                WalletTransactionType::PresignedPurchase => unreachable!("not a vanilla end"),
             }
         }
         let (psbt, txid) = dummy_psbt();
@@ -13518,6 +13519,7 @@ pub(crate) mod send_end_tests {
                 }
                 WalletTransactionType::SendBtc => block_on(wallet.send_btc_end(online, psbt)),
                 WalletTransactionType::Drain => block_on(wallet.drain_to_end(online, psbt)),
+                WalletTransactionType::PresignedPurchase => unreachable!("not a vanilla end"),
             };
             let expected = match r#type {
                 WalletTransactionType::CreateUtxos => s!("1"),
