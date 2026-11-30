@@ -4,6 +4,9 @@
 
 use super::*;
 
+mod presigned_sale;
+pub use presigned_sale::PresignedReceive;
+
 const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSchema::Ifa];
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
     [AssetSchema::Ifa, AssetSchema::Bfa];
@@ -1003,12 +1006,13 @@ pub(crate) struct ConsignmentPayment<'c> {
 
 pub(crate) enum ReceiveMatcher {
     Blind(SecretSeal),
-    /// the script paid and the blinding of the seal, derived from the keys of both parties
-    Witness(ScriptBuf, u64),
+    /// the script paid and the blinding of the seal, derived from the keys of both parties (`None`
+    /// for a pre-signed purchase: the seller made its seal before the buyer existed)
+    Witness(ScriptBuf, Option<u64>),
 }
 
 impl DbTransfer {
-    pub(crate) fn receive_matcher(&self, blinding: u64) -> Result<ReceiveMatcher, Error> {
+    pub(crate) fn receive_matcher(&self, blinding: Option<u64>) -> Result<ReceiveMatcher, Error> {
         let recipient_id = self
             .recipient_id
             .clone()
@@ -1179,6 +1183,24 @@ impl Indexer {
                     .await
                     .map_err(IndexerError::from)?
                     .is_some_and(|s| s.spent && s.status.is_some_and(|ts| ts.confirmed)),
+            })
+        })
+        .await
+    }
+
+    /// The TX that spends the output at `outpoint`, and whether it is confirmed.
+    pub(crate) async fn output_spender(
+        &self,
+        outpoint: &BdkOutPoint,
+    ) -> Result<Option<(Txid, bool)>, Error> {
+        crate::abort::race(async move {
+            Ok(match self {
+                Indexer::EsploraAsync(client) => client
+                    .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                    .await
+                    .map_err(IndexerError::from)?
+                    .filter(|s| s.spent)
+                    .and_then(|s| s.txid.map(|t| (t, s.status.is_some_and(|ts| ts.confirmed)))),
             })
         })
         .await
@@ -2044,7 +2066,7 @@ impl Wallet {
                         }
                         // the blinding is derived from the keys of both parties, so a seal with a
                         // different one doesn't pay this transfer
-                        if *blinding != seal.blinding {
+                        if blinding.is_some_and(|b| b != seal.blinding) {
                             continue;
                         }
                         let vout = seal.vout.into_u32();
@@ -2942,7 +2964,10 @@ impl Wallet {
             Some(db_data.asset_transfers.clone()),
             Some(db_data.transfers.clone()),
         )?;
-        let reserved = self.get_reserved_outpoints()?;
+        // the output of an offer being cancelled can be spent (not used for change: see
+        // `get_available_allocations`)
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(true));
         unspents.retain(|u| !reserved.contains(&u.utxo.outpoint()));
 
         let input_unspents = self.get_input_unspents(&unspents)?;
@@ -4866,8 +4891,9 @@ impl Wallet {
             self.logger,
             "Refusing invalid consignment for {recipient_id}"
         );
-        // a mint has no operation on the sender proxy: it gets no NACK
-        if !mint {
+        // a mint has no operation on the sender proxy, a pre-signed purchase has no sender: they
+        // get no NACK
+        if !mint && !self.is_presigned_receive(recipient_id) {
             match self
                 .sign_and_post_ack(
                     &data.sender_proxy,
@@ -5608,11 +5634,40 @@ impl Wallet {
             .expect("transfer should have a recipient ID");
         debug!(self.logger, "Recipient ID: {recipient_id}");
 
+        let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
+
+        // a pre-signed purchase gets its consignment from the buyer's own call, never from a proxy
+        if self.is_presigned_receive(&recipient_id) {
+            let Some(consignment) = self
+                .received_consignments
+                .get(&self.get_receive_dir(&transfer))
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let recipient_seed =
+                batch_transfer
+                    .operation_secret_key
+                    .clone()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing operation secret key"),
+                    })?;
+            let data = self.presigned_receive_data(&consignment, &transfer);
+            return self
+                ._process_received_consignment_async(
+                    batch_transfer,
+                    &asset_transfer,
+                    &transfer,
+                    &data,
+                    &recipient_seed,
+                    &mut updated_batch_transfer,
+                )
+                .await;
+        }
+
         let tte_data = self
             .database
             .get_transfer_transport_endpoints_data(transfer.idx)?;
-
-        let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
 
         // the recipient's per-operation Ed25519 secret seed (used to derive the shared secret)
         let recipient_seed =
@@ -6223,7 +6278,7 @@ impl Wallet {
             error!(self.logger, "Invalid sender pubkey");
             return Ok(None);
         };
-        let matcher = first.receive_matcher(blinding)?;
+        let matcher = first.receive_matcher(Some(blinding))?;
         let (payments, _) = self.new_payments(&consignment, &matcher, first, None)?;
         if payments.len() != 1 {
             error!(
@@ -6363,17 +6418,29 @@ impl Wallet {
                 .await;
         }
 
-        let Some(blinding) = Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)? else {
-            error!(self.logger, "Invalid sender pubkey");
-            return self
-                ._refuse_consignment_async(
-                    data,
-                    transfer,
-                    recipient_seed,
-                    updated_batch_transfer,
-                    mint_known,
-                )
-                .await;
+        // the seal blinding is derived from the keys of both parties, but a pre-signed purchase
+        // has no sender: its seal was made before the buyer existed
+        let presigned = transfer
+            .recipient_id
+            .as_deref()
+            .is_some_and(|r| self.is_presigned_receive(r));
+        let blinding = if presigned {
+            None
+        } else {
+            let Some(blinding) = Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)?
+            else {
+                error!(self.logger, "Invalid sender pubkey");
+                return self
+                    ._refuse_consignment_async(
+                        data,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
+            };
+            Some(blinding)
         };
         let matcher = transfer.receive_matcher(blinding)?;
 
@@ -6617,6 +6684,32 @@ impl Wallet {
             .values()
             .map(|a| u128::from(a.main_amount()))
             .sum();
+        // a pre-signed purchase gets exactly what it bought, on the seal output
+        if presigned
+            && (vout != Some(crate::wallet::presigned::PRESIGNED_SEAL_VOUT)
+                || receiving
+                    .values()
+                    .any(|a| !matches!(a, Assignment::Fungible(_)))
+                || transfer
+                    .requested_assignment
+                    .as_ref()
+                    .map(|a| u128::from(a.main_amount()))
+                    != Some(received_amount))
+        {
+            error!(
+                self.logger,
+                "Pre-signed purchase pays {received_amount} at {vout:?}, not what was bought"
+            );
+            return self
+                ._refuse_consignment_async(
+                    data,
+                    transfer,
+                    recipient_seed,
+                    updated_batch_transfer,
+                    mint_known,
+                )
+                .await;
+        }
         if taken.asset_amount + received_amount > u128::from(u64::MAX) {
             error!(
                 self.logger,
@@ -6803,6 +6896,7 @@ impl Wallet {
                         // the proxy can delete the media before the mint settles: verify it now
                         if asset_transfer.asset_id.is_none()
                             && self.database.check_asset_exists(asset_id.clone()).is_err()
+                            && !presigned
                             && !self
                                 ._contract_media_verified(
                                     &runtime,
@@ -6898,15 +6992,18 @@ impl Wallet {
                 debug!(self.logger, "Receiving unknown contract...");
                 let valid_contract = valid_consignment.clone().into_valid_contract();
 
-                if !self
-                    ._contract_media_verified(
-                        &runtime,
-                        &valid_contract,
-                        asset_schema,
-                        data,
-                        recipient_seed,
-                    )
-                    .await?
+                // a pre-signed purchase has no sender proxy to fetch the media from: the asset is
+                // taken without it
+                if !presigned
+                    && !self
+                        ._contract_media_verified(
+                            &runtime,
+                            &valid_contract,
+                            asset_schema,
+                            data,
+                            recipient_seed,
+                        )
+                        .await?
                 {
                     return self
                         ._refuse_consignment_async(
@@ -7018,6 +7115,9 @@ impl Wallet {
             ));
         }
 
+        if presigned {
+            return self.presigned_receive_accepted(transfer, updated_batch_transfer);
+        }
         self._ack_received_consignment(
             batch_transfer,
             transfer,
@@ -7534,6 +7634,15 @@ impl Wallet {
             if tx_height > safe_height {
                 return Ok(None);
             }
+        }
+
+        if transfer
+            .recipient_id
+            .as_deref()
+            .is_some_and(|r| self.is_presigned_receive(r))
+        {
+            let mut updated: DbBatchTransferActMod = batch_transfer.clone().into();
+            return self.presigned_receive_accepted(&transfer, &mut updated);
         }
 
         let consignment_bytes = self
@@ -16274,7 +16383,7 @@ pub(crate) mod send_end_tests {
                             let vout = s.vout.into_u32();
                             let script = wb.tx.output[vout as usize].script_pubkey.clone();
                             Some((
-                                ReceiveMatcher::Witness(script, s.blinding),
+                                ReceiveMatcher::Witness(script, Some(s.blinding)),
                                 wb.witness_id().to_string(),
                                 vout,
                             ))

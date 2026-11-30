@@ -1731,8 +1731,16 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Return the inputs reserved by colored operations.
+    /// Return the outputs no operation may use: the inputs reserved by colored operations (see
+    /// [`Wallet::operation_reserved_outpoints`]) and the outputs reserved for pre-signed sales.
     pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(false));
+        Ok(reserved)
+    }
+
+    /// Return the inputs reserved by colored operations.
+    pub(crate) fn operation_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
         Ok(self
             .database
             .iter_reserved_txos()?
@@ -2802,7 +2810,11 @@ impl Wallet {
         Ok(psbt.to_string())
     }
 
-    fn _sign_psbt(&self, psbt: &mut Psbt, sign_options: Option<SignOptions>) -> Result<(), Error> {
+    pub(crate) fn _sign_psbt(
+        &self,
+        psbt: &mut Psbt,
+        sign_options: Option<SignOptions>,
+    ) -> Result<(), Error> {
         let sign_options = sign_options.unwrap_or_default();
         let [colored, vanilla] = &self.signers;
         self.bdk_wallet
