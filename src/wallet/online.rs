@@ -5,7 +5,7 @@
 use super::*;
 
 mod presigned_sale;
-pub use presigned_sale::PresignedReceive;
+pub use presigned_sale::{PresignedBuy, PresignedReceive};
 
 const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSchema::Ifa];
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
