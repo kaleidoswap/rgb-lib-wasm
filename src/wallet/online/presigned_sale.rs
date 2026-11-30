@@ -771,6 +771,8 @@ impl Wallet {
         }
         let fee_rate_checked = self._check_fee_rate(fee_rate)?;
         let info = self.check_presigned_listing(template.clone())?;
+        let t = Psbt::from_str(template.trim())?;
+        self.check_not_own_offer(&t)?;
         let seal = self.presigned_receive_seal(&recipient_id, &asset_id, amount)?;
 
         let seller_op = OutPoint::from(parse_outpoint(&info.seller_outpoint)?);
@@ -790,7 +792,6 @@ impl Wallet {
         };
 
         self.fast_sync(false).await?;
-        let t = Psbt::from_str(template.trim())?;
         let mut unspendable = self._get_unspendable_bdk_outpoints()?;
         unspendable.extend(self.get_reserved_vanilla_outpoints()?);
         let mut seller_input = t.inputs[PRESIGNED_SELLER_INDEX].clone();
@@ -996,6 +997,18 @@ impl Wallet {
         res
     }
 
+    /// A wallet cannot buy an offer it listed: the seller's output must not be one of its own.
+    fn check_not_own_offer(&self, template: &Psbt) -> Result<(), Error> {
+        let seller = template.inputs[PRESIGNED_SELLER_INDEX]
+            .witness_utxo
+            .as_ref()
+            .ok_or_else(|| invalid_listing("the seller's input has no witness UTXO"))?;
+        if self.bdk_wallet.is_mine(seller.script_pubkey.clone()) {
+            return Err(invalid_listing("the offer was listed by this wallet"));
+        }
+        Ok(())
+    }
+
     /// The seal script of the witness receive `recipient_id` of this wallet, which must wait for
     /// exactly `amount` of `asset_id`.
     fn presigned_receive_seal(
@@ -1193,6 +1206,25 @@ mod tests {
                 .unwrap()
                 .contains(&coin)
         );
+    }
+
+    #[test]
+    fn a_wallet_cannot_buy_its_own_offer() {
+        let mut seller = wallet();
+        let l = listing(300, 20_000, 0xd2);
+        let mut t = Psbt::from_str(&l.template).unwrap();
+        assert!(seller.check_not_own_offer(&t).is_ok());
+        let own = seller
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        t.inputs[PRESIGNED_SELLER_INDEX]
+            .witness_utxo
+            .as_mut()
+            .unwrap()
+            .script_pubkey = own;
+        let err = seller.check_not_own_offer(&t).unwrap_err().to_string();
+        assert!(err.contains("listed by this wallet"), "{err}");
     }
 
     #[test]
