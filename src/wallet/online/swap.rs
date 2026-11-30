@@ -203,6 +203,19 @@ impl Wallet {
             |o| self.bdk_wallet.get_utxo(*o).is_some(),
         )?;
 
+        // the rest of the tokens must land on the colored side of this wallet
+        if let Some(vout) = change_vout {
+            let script = &draft.unsigned_tx.output[vout as usize].script_pubkey;
+            if !matches!(
+                self.bdk_wallet.derivation_of_spk(script.clone()),
+                Some((KeychainKind::External, _))
+            ) {
+                return Err(swap_refused(
+                    "the output for the rest of the tokens is not on this wallet's colored side",
+                ));
+            }
+        }
+
         // the buyer's blind invoice
         let chainnet: ChainNet = self.bitcoin_network().into();
         let operation_sk = crate::encryption::gen_ed25519();
@@ -648,7 +661,8 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Buyer: build the draft of a swap paying `price_sats` to the seller's `payout_script` (hex)
+    /// Buyer: build the draft of a swap paying `price_sats` plus the seal's own sats to the
+    /// seller's `payout_script` (hex)
     /// for `amount` of `asset_id` from the seller's `seal_outpoint`, received on the held blind
     /// receive `recipient_id`. With `change_sats`, an output of that much goes back to the seal's
     /// script for the rest of the seller's tokens (a partial fill). This wallet's coins pay the
@@ -757,7 +771,11 @@ impl Wallet {
             .set_exact_sequence(Sequence::MAX)
             .fee_rate(fee_rate_checked);
         tx_builder.add_recipient(ScriptBuf::from_bytes(vec![0x6a]), BdkAmount::ZERO);
-        tx_builder.add_recipient(payout.clone(), BdkAmount::from_sat(price_sats));
+        // the seal's own sats go back to the seller with the price, not to the buyer or the fee
+        tx_builder.add_recipient(
+            payout.clone(),
+            BdkAmount::from_sat(price_sats + seal_txout.value.to_sat()),
+        );
         if change_sats > 0 {
             tx_builder.add_recipient(
                 seal_txout.script_pubkey.clone(),
@@ -881,7 +899,14 @@ impl Wallet {
             witness_utxo: draft.inputs[SWAP_SEAL_INDEX].witness_utxo.clone(),
             ..Default::default()
         };
-        self._sign_psbt(&mut psbt, None)?;
+        // taproot: the sighash commits to every input's amount and script
+        self._sign_psbt(
+            &mut psbt,
+            Some(SignOptions {
+                trust_witness_utxo: true,
+                ..Default::default()
+            }),
+        )?;
         if (1..psbt.inputs.len()).any(|i| {
             psbt.inputs[i].final_script_witness.is_none() && psbt.inputs[i].final_script_sig.is_none()
         }) {

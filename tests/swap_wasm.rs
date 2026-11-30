@@ -188,7 +188,7 @@ async fn swap(
         partial,
     };
     // a draft paying less than the price is refused
-    assert!(begin.run(seller, online, PRICE + 1).await.is_err());
+    assert!(begin.run(seller, online, PRICE + 1_000_000).await.is_err());
     let sale = begin.run(seller, online, PRICE).await.unwrap();
     assert_eq!(sale.stage, SwapSaleStage::Coloured);
     // the seal is out of other operations

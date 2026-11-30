@@ -502,6 +502,14 @@ impl Wallet {
         let info = self
             .swap_receive_info(recipient_id)?
             .ok_or_else(|| swap_refused("the seller's transfer has not been checked yet"))?;
+        if info.txid != txid
+            || buy.asset_id.as_ref() != Some(&info.asset_id)
+            || buy.amount != Some(info.amount)
+        {
+            return Err(swap_refused(
+                "the seller's transfer no longer matches what this wallet signed",
+            ));
+        }
         if !verify_swap_commit(
             &info.sender_public_key,
             commitment.trim(),

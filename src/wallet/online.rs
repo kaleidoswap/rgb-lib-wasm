@@ -5484,14 +5484,21 @@ impl Wallet {
         let Some(mut buy) = self.get_swap_buy(recipient_id) else {
             return Ok(None);
         };
-        if buy.accepted {
-            return Ok(None);
-        }
         let txid = match &updated_batch_transfer.txid {
             ActiveValue::Set(Some(t)) => Some(t.clone()),
             _ => batch_transfer.txid.clone(),
         }
         .ok_or(InternalError::Unexpected)?;
+        // once signed, only the consignment of that TX may be ACKed or recorded
+        if let Some(bound) = buy.txid.as_deref()
+            && bound != txid
+        {
+            warn!(self.logger, "Swap receive got a consignment for another TX: holding it");
+            return Ok(Some(None));
+        }
+        if buy.accepted {
+            return Ok(None);
+        }
         if buy.received.as_ref().map(|r| r.txid.as_str()) != Some(txid.as_str()) {
             let asset_transfer = self
                 .database
