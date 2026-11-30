@@ -3657,6 +3657,8 @@ impl Wallet {
                 WalletTransactionType::CreateUtxos => create_utxos_txids.push(tx.txid.clone()),
                 WalletTransactionType::Drain => drain_txids.push(tx.txid.clone()),
                 WalletTransactionType::SendBtc => send_btc_txids.push(tx.txid.clone()),
+                // the purchase also has a receive: listed as an RGB transfer TX below
+                WalletTransactionType::PresignedPurchase => {}
             }
         }
         let rgb_send_txids: Vec<String> = self
@@ -3689,7 +3691,12 @@ impl Wallet {
                     _ => None,
                 };
                 let (sent, received) = self.bdk_wallet.sent_and_received(&t.tx_node);
-                let fee = self.bdk_wallet.calculate_fee(&t.tx_node).unwrap();
+                // a TX spending another wallet's output (a pre-signed sale) has a fee only
+                // once that output is known to BDK
+                let fee = self
+                    .bdk_wallet
+                    .calculate_fee(&t.tx_node)
+                    .unwrap_or(BdkAmount::ZERO);
                 Transaction {
                     transaction_type,
                     txid,
@@ -3710,6 +3717,7 @@ impl Wallet {
                     WalletTransactionType::CreateUtxos => TransactionType::CreateUtxos,
                     WalletTransactionType::Drain => TransactionType::Drain,
                     WalletTransactionType::SendBtc => TransactionType::SendBtc,
+                    WalletTransactionType::PresignedPurchase => TransactionType::RgbSend,
                 },
                 txid: w.txid,
                 received: w.received,

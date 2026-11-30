@@ -294,6 +294,8 @@ pub enum WalletTransactionType {
     Drain = 2,
     /// Transaction used to send BTC
     SendBtc = 3,
+    /// Transaction buying a pre-signed sale (instant offer)
+    PresignedPurchase = 4,
 }
 
 /// An RGB assignment.
