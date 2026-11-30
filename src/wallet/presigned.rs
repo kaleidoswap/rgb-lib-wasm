@@ -525,8 +525,10 @@ fn check_final(
     Ok(tx.compute_txid().to_string())
 }
 
-/// The buyer's check of its signed TX (hex) before broadcasting it: see [`check_final`]. Return
-/// its TXID.
+/// The buyer's check of its signed TX (hex) before broadcasting it: same version and lock time as
+/// the template, the seller's input at index 1 with its sequence, the commitment and the payout
+/// unchanged, the seal at output 2 paying `seal_script` with 330 sats, no other OP_RETURN, and the
+/// seller's signature valid for it. Return its TXID.
 pub fn check_presigned_final(
     template: &str,
     final_tx: &str,

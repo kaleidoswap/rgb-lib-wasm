@@ -258,6 +258,12 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: 600
         run: 'wasm-pack test --headless --firefox --release --lib -- test_receive::'
 
+      - name: Run pre-signed sale tests
+        if: matrix.group == 'send'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 900
+        run: wasm-pack test --headless --firefox --release --test presigned_wasm
+
       - name: Run persistence tests
         if: matrix.group == 'wallet'
         env:
