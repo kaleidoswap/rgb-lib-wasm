@@ -648,6 +648,15 @@ impl Wallet {
                 "the offer is unavailable: the seller's output is already spent",
             ));
         }
+        // the seller's output must be on chain, confirmed, as signed; its TX lets the wallet sign
+        let seller_tx = match self.indexer().get_tx_with_status(&seller_op.txid).await? {
+            Some((tx, Some(_), _)) => tx,
+            _ => {
+                return Err(invalid_listing(
+                    "the seller's output is not in a confirmed TX",
+                ));
+            }
+        };
 
         self.fast_sync(false).await?;
         let t = Psbt::from_str(template.trim())?;
@@ -734,7 +743,7 @@ impl Wallet {
             buyer_inputs.clone(),
             &seal.to_hex_string(),
             extra,
-            None,
+            Some(serialize_hex(&seller_tx)),
         )?;
         let psbt = Psbt::from_str(&psbt_str)?;
         let unsigned_hex = serialize_hex(&psbt.unsigned_tx);

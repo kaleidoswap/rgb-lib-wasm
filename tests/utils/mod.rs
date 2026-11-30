@@ -18,6 +18,7 @@ pub const PROXY_AUTH_URL: &str = "http://127.0.0.1:3020/json-rpc";
 #[allow(dead_code)]
 pub const PROXY_AUTH_SEED: &str =
     "c01959890b0f215ff37637c58762a4eab0a2ec8be09c6a8436034c8f34b1c07e";
+#[allow(dead_code)]
 pub const VSS_SERVER_URL: &str = "http://127.0.0.1:8082/vss";
 #[allow(dead_code)]
 pub const EVM_RPC_URL: &str = "http://127.0.0.1:8545";
