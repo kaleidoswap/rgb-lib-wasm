@@ -6,8 +6,8 @@ use super::*;
 pub(crate) use crate::database::memory_db::{
     ActiveValue, DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
     DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod,
-    DbMedia, DbMediaActMod, DbPendingWitnessScript, DbPendingWitnessScriptActMod, DbTransfer,
-    DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
+    DbMedia, DbMediaActMod, DbPendingWitnessScript, DbPendingWitnessScriptActMod, DbToken,
+    DbTransfer, DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
     DbTransportEndpoint, DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransaction,
     DbWalletTransactionActMod,
 };

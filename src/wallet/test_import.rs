@@ -14,7 +14,8 @@ use crate::wallet::offline::test_wallet::{
     add_fake_txos, assert_no_partial_change, set_media, state,
 };
 use crate::wallet::{
-    AssetFilter, Balance, Invoice, Online, SinglesigKeys, TransferScope, Wallet, WalletData,
+    AssetFilter, Balance, Invoice, MediaInput, Online, SinglesigKeys, TransferScope, Wallet,
+    WalletData,
 };
 use crate::{
     AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_ASSET, Operation, RgbTransfer,
@@ -370,8 +371,8 @@ async fn import_contract_success() {
 
 #[wasm_bindgen_test]
 async fn import_contract_all_schemas() {
-    let schemas = vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
-    let a = offline_issuer(schemas.clone());
+    let schemas = AssetSchema::VALUES.to_vec();
+    let mut a = offline_issuer(schemas.clone());
     let (wd, keys) = wallet_data(schemas);
     let mut b = Wallet::new(wd, keys).unwrap();
     for schema in AssetSchema::VALUES {
@@ -381,6 +382,36 @@ async fn import_contract_all_schemas() {
                 a.issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
                     .unwrap()
                     .asset_id
+            }
+            AssetSchema::Uda => {
+                let media = |bytes: &[u8]| MediaInput {
+                    bytes: bytes.to_vec(),
+                    mime: s("image/png"),
+                };
+                a.issue_asset_uda(
+                    s("UDA"),
+                    s("Uda"),
+                    None,
+                    0,
+                    Some(media(b"uda media")),
+                    vec![media(b"uda attachment")],
+                )
+                .unwrap()
+                .asset_id
+            }
+            AssetSchema::Cfa => {
+                a.issue_asset_cfa(
+                    s("Cfa"),
+                    None,
+                    0,
+                    vec![100],
+                    Some(MediaInput {
+                        bytes: b"cfa media".to_vec(),
+                        mime: s("text/plain"),
+                    }),
+                )
+                .unwrap()
+                .asset_id
             }
             AssetSchema::Ifa => {
                 a.issue_asset_ifa(

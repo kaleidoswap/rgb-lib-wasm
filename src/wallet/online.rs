@@ -649,7 +649,7 @@ fn genesis_reject_list_source_validated(
             .map(RejectListUrl::from_strict_serialized)
             .transpose()
             .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
-        AssetSchema::Nia => Ok(None),
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => Ok(None),
     };
     source.map_err(|e| Error::Internal {
         details: format!("invalid reject list in a validated genesis: {e}"),
@@ -4157,6 +4157,8 @@ impl Wallet {
             all_opout_state_vec.sort_by_key(|(_, _, state)| state_amount(state));
 
             let mut inputs_added = AssignmentsCollection::default();
+            // a UDA contract has a single state
+            let mut uda_state = None;
             let mut asset_transition_builder = runtime.transition_builder(
                 transfer_info.asset_info.contract_id,
                 transfer_info.main_transition.clone().type_name(),
@@ -4196,6 +4198,9 @@ impl Wallet {
                 }
 
                 inputs_added.add_opout_state(&opout, &state);
+                if let AllocatedState::Data(_) = &state {
+                    uda_state = Some(state.clone());
+                }
                 transfer_info
                     .assignments_spent
                     .entry(txo_idx)
@@ -4243,6 +4248,10 @@ impl Wallet {
 
                 let (ty, state) = match &recipient.assignment {
                     Assignment::Fungible(amt) => (OS_ASSET, Amount::from(*amt).into()),
+                    Assignment::NonFungible => (
+                        OS_ASSET,
+                        uda_state.clone().ok_or(InternalError::Unexpected)?,
+                    ),
                     Assignment::InflationRight(amt) => (OS_INFLATION, Amount::from(*amt).into()),
                     Assignment::LinkRight => (OS_LINK, AllocatedState::Void),
                     Assignment::MintRight => (OS_MINT, AllocatedState::Void),
@@ -8338,11 +8347,15 @@ impl Wallet {
         mint: bool,
     ) -> Result<LocalRecipient, Error> {
         match (&recipient.assignment, schema) {
-            (Assignment::Fungible(amt), AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa) => {
+            (
+                Assignment::Fungible(amt),
+                AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa,
+            ) => {
                 if *amt == 0 {
                     return Err(Error::InvalidAmountZero);
                 }
             }
+            (Assignment::NonFungible, AssetSchema::Uda) => {}
             (Assignment::InflationRight(amt), AssetSchema::Ifa) => {
                 if *amt == 0 {
                     return Err(Error::InvalidAmountZero);
@@ -8950,7 +8963,7 @@ impl Wallet {
     ) -> Result<(), Error> {
         let asset = self.database.check_asset_exists(asset_id.to_string())?;
         let medias = self
-            .get_asset_medias(asset.media_idx)?
+            .get_asset_medias(&asset)?
             .into_iter()
             .map(|m| match self.media.get(&m.digest) {
                 Some(bytes) => Ok((m.digest, bytes.clone())),

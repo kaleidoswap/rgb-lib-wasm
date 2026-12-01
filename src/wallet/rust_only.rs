@@ -109,12 +109,17 @@ impl Wallet {
                 runtime.transition_builder(contract_id, "transfer")?;
 
             let mut asset_available_amt = 0;
+            let mut uda_state = None;
             for (_, opout_state_map) in
                 runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())?
             {
                 for (opout, state) in opout_state_map {
                     if let AllocatedState::Amount(amt) = &state {
                         asset_available_amt += amt.as_u64();
+                    } else if let AllocatedState::Data(_) = &state {
+                        // a UDA contract has a single state
+                        asset_available_amt = 1;
+                        uda_state = Some(state.clone());
                     }
                     asset_transition_builder = asset_transition_builder.add_input(opout, state)?;
                 }
@@ -144,12 +149,21 @@ impl Wallet {
                 beneficiaries.push(seal);
 
                 match schema {
-                    AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa => {
+                    AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => {
                         asset_transition_builder = asset_transition_builder.add_fungible_state(
                             assignment_name.clone(),
                             seal,
                             amount,
                         )?;
+                    }
+                    AssetSchema::Uda => {
+                        if let Some(AllocatedState::Data(state)) = &uda_state {
+                            asset_transition_builder = asset_transition_builder.add_data(
+                                assignment_name.clone(),
+                                seal,
+                                Allocation::from(state.clone()),
+                            )?;
+                        }
                     }
                 }
             }
@@ -365,6 +379,61 @@ impl Wallet {
                     bridge_location: None,
                     reject_list: None,
                     linked_from_contract: None,
+                    token: None,
+                }
+            }
+            AssetSchema::Uda => {
+                let contract = runtime.contract_wrapper::<UniqueDigitalAsset>(contract_id)?;
+                let spec = contract.spec();
+                let media_idx = if let Some(attachment) = contract.contract_terms().media {
+                    Some(self.get_or_insert_media(
+                        hex::encode(attachment.digest),
+                        attachment.ty.to_string(),
+                    )?)
+                } else {
+                    None
+                };
+                LocalAssetData {
+                    name: spec.name().to_string(),
+                    precision: spec.precision.into(),
+                    ticker: Some(spec.ticker().to_string()),
+                    details: spec.details().map(|d| d.to_string()),
+                    media_idx,
+                    initial_supply: 1,
+                    max_supply: None,
+                    known_circulating_supply: None,
+                    bridge_location: None,
+                    reject_list: None,
+                    linked_from_contract: None,
+                    token: Some(Token::from_token_data(
+                        &contract.token_data(),
+                        self.get_media_dir(),
+                    )),
+                }
+            }
+            AssetSchema::Cfa => {
+                let contract = runtime.contract_wrapper::<CollectibleFungibleAsset>(contract_id)?;
+                let media_idx = if let Some(attachment) = contract.contract_terms().media {
+                    Some(self.get_or_insert_media(
+                        hex::encode(attachment.digest),
+                        attachment.ty.to_string(),
+                    )?)
+                } else {
+                    None
+                };
+                LocalAssetData {
+                    name: contract.name().to_string(),
+                    precision: contract.precision().into(),
+                    ticker: None,
+                    details: contract.details().map(|d| d.to_string()),
+                    media_idx,
+                    initial_supply: contract.total_issued_supply().into(),
+                    max_supply: None,
+                    known_circulating_supply: None,
+                    bridge_location: None,
+                    reject_list: None,
+                    linked_from_contract: None,
+                    token: None,
                 }
             }
             AssetSchema::Ifa => {
@@ -407,6 +476,7 @@ impl Wallet {
                     bridge_location: None,
                     reject_list,
                     linked_from_contract: contract_link(contract.link_from())?,
+                    token: None,
                 }
             }
             AssetSchema::Bfa => {
@@ -432,6 +502,7 @@ impl Wallet {
                     bridge_location: Some(contract.bridge_location().into()),
                     reject_list,
                     linked_from_contract: contract_link(contract.link_from())?,
+                    token: None,
                 }
             }
         };
@@ -454,7 +525,7 @@ impl Wallet {
     pub fn list_asset_media(&self, asset_id: String) -> Result<HashSet<Media>, Error> {
         info!(self.logger, "Listing media for asset '{}'...", asset_id);
         let asset = self.database.check_asset_exists(asset_id)?;
-        let medias = self.get_asset_medias(asset.media_idx)?;
+        let medias = self.get_asset_medias(&asset)?;
         info!(self.logger, "List asset media completed");
         Ok(medias)
     }
