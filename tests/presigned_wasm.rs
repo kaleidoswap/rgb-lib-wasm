@@ -281,7 +281,10 @@ async fn test_presigned_sale_end_to_end() {
     );
     full_sync(&mut seller, &online).await;
     let sb = seller.get_asset_balance(asset_id.clone()).unwrap();
-    assert_eq!(sb.spendable, 0, "seller after the sale is broadcast: {sb:?}");
+    assert_eq!(
+        sb.spendable, 0,
+        "seller after the sale is broadcast: {sb:?}"
+    );
 
     settle(&mut buyer, &buyer_online, &[rid.clone()]).await;
     assert_eq!(
