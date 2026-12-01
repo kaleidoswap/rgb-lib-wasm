@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use wasm_bindgen_test::*;
 
-use super::offline::MAX_CONTRACT_SIZE;
+use super::offline::{MAX_CONTRACT_SIZE, Metadata};
 use super::test_bfa::utils::*;
 use super::test_bfa::{
     funded_wallet, s, send, send_and_settle, send_recipients, settle_both, wallet_data,
@@ -400,10 +400,21 @@ fn last_operation(wallet: &Wallet) -> i128 {
         .map_or(0, |i| i.last_operation_timestamp.parse().unwrap())
 }
 
+// A token's media paths point into each wallet's own media directory.
+fn metadata_without_media_paths(wallet: &Wallet, asset_id: &str) -> Metadata {
+    let mut metadata = wallet.get_asset_metadata(asset_id.to_string()).unwrap();
+    if let Some(token) = metadata.token.as_mut() {
+        for media in token.media.iter_mut().chain(token.attachments.values_mut()) {
+            media.file_path = media.digest.clone();
+        }
+    }
+    metadata
+}
+
 fn assert_same_metadata(a: &Wallet, b: &Wallet, asset_id: &str) {
     assert_eq!(
-        b.get_asset_metadata(asset_id.to_string()).unwrap(),
-        a.get_asset_metadata(asset_id.to_string()).unwrap()
+        metadata_without_media_paths(b, asset_id),
+        metadata_without_media_paths(a, asset_id)
     );
 }
 
