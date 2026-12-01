@@ -264,6 +264,25 @@ async fn test_presigned_sale_end_to_end() {
     assert_eq!(res.status, TransferStatus::WaitingConfirmations);
     assert!(res.broadcast);
 
+    // before settlement the purchase is counted once, and the seller no longer spends the output
+    let incoming = |w: &Wallet| -> Vec<_> {
+        w.list_transfers(AssetFilter::Id(asset_id.clone()), TransferScope::All)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.kind != TransferKind::Send && t.kind != TransferKind::Issuance)
+            .map(|t| (t.kind, t.status, t.requested_assignment, t.assignments))
+            .collect()
+    };
+    let b = buyer.get_asset_balance(asset_id.clone()).unwrap();
+    let pending = incoming(&buyer);
+    assert!(
+        b.future == AMOUNT && pending.len() == 1,
+        "buyer before settlement: {b:?} transfers {pending:?}"
+    );
+    full_sync(&mut seller, &online).await;
+    let sb = seller.get_asset_balance(asset_id.clone()).unwrap();
+    assert_eq!(sb.spendable, 0, "seller after the sale is broadcast: {sb:?}");
+
     settle(&mut buyer, &buyer_online, &[rid.clone()]).await;
     assert_eq!(
         buyer.get_asset_balance(asset_id.clone()).unwrap().settled,

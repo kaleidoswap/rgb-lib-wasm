@@ -3488,11 +3488,33 @@ impl Wallet {
     pub fn get_asset_balance(&self, asset_id: String) -> Result<Balance, Error> {
         info!(self.logger, "Getting balance for asset '{}'...", asset_id);
         self.database.check_asset_exists(asset_id.clone())?;
-        let balance = self
+        let mut balance = self
             .database
-            .get_asset_balance(asset_id, None, None, None, None, None);
+            .get_asset_balance(asset_id.clone(), None, None, None, None, None)?;
+        // what an open instant offer (or the caller) holds cannot be sent
+        let listed: HashSet<Outpoint> = self
+            .presigned_reserved_outpoints(true)
+            .into_iter()
+            .collect();
+        if !listed.is_empty() {
+            let txos: Vec<DbTxo> = self
+                .database
+                .iter_txos()?
+                .into_iter()
+                .filter(|t| !t.spent && listed.contains(&t.outpoint()))
+                .collect();
+            let held: u64 = self
+                .database
+                .get_rgb_allocations(txos, None, None, None, None)?
+                .iter()
+                .flat_map(|u| u.rgb_allocations.iter())
+                .filter(|a| a.asset_id.as_deref() == Some(asset_id.as_str()) && a.settled())
+                .map(|a| a.assignment.main_amount())
+                .sum();
+            balance.spendable = balance.spendable.saturating_sub(held);
+        }
         info!(self.logger, "Get asset balance completed");
-        balance
+        Ok(balance)
     }
 
     /// Return the [`BtcBalance`] of the internal Bitcoin wallets.
