@@ -1612,6 +1612,12 @@ impl InMemoryDb {
         let colorings = colorings.unwrap_or_else(|| self.iter_colorings().unwrap_or_default());
         let txos = txos.unwrap_or_else(|| self.iter_txos().unwrap_or_default());
 
+        // asset transfers whose receive is already an allocation on a TXO: counted there
+        let colored_receives: HashSet<i32> = colorings
+            .iter()
+            .filter(|c| c.incoming())
+            .map(|c| c.asset_transfer_idx)
+            .collect();
         let txos_allocations = self.get_rgb_allocations(
             txos,
             Some(colorings),
@@ -1645,7 +1651,9 @@ impl InMemoryDb {
         let witness_pending: u128 = transfers
             .iter()
             .filter(|t| {
-                t.incoming && matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. }))
+                t.incoming
+                    && matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. }))
+                    && !colored_receives.contains(&t.asset_transfer_idx)
             })
             .filter_map(
                 |t| match t.related_transfers(&asset_transfers, &batch_transfers) {
