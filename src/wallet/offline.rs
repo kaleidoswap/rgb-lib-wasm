@@ -6002,11 +6002,15 @@ pub(crate) mod test_wallet {
 
     /// Add three unspent TXOs, so that the wallet can issue with no indexer.
     pub(crate) fn add_fake_txos(wallet: &Wallet) {
+        add_fake_txos_on(wallet, "11");
+    }
+
+    pub(crate) fn add_fake_txos_on(wallet: &Wallet, txid_byte: &str) {
         for vout in 0..3 {
             wallet
                 .database
                 .set_txo(DbTxoActMod {
-                    txid: ActiveValue::Set("11".repeat(32)),
+                    txid: ActiveValue::Set(txid_byte.repeat(32)),
                     vout: ActiveValue::Set(vout),
                     btc_amount: ActiveValue::Set(s!("1000")),
                     spent: ActiveValue::Set(false),

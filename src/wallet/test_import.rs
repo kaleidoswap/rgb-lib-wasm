@@ -11,7 +11,7 @@ use crate::encryption::sha256_digest;
 use crate::no_wallet::RgbRejectListInfo;
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
 use crate::wallet::offline::test_wallet::{
-    add_fake_txos, assert_no_partial_change, set_media, state,
+    add_fake_txos, add_fake_txos_on, assert_no_partial_change, set_media, state,
 };
 use crate::wallet::{
     AssetFilter, Balance, Invoice, MediaInput, Online, SinglesigKeys, TransferScope, Wallet,
@@ -384,6 +384,7 @@ async fn import_contract_success() {
 async fn import_contract_all_schemas() {
     let schemas = AssetSchema::VALUES.to_vec();
     let mut a = offline_issuer(schemas.clone());
+    add_fake_txos_on(&a, "22");
     let (wd, keys) = wallet_data(schemas);
     let mut b = Wallet::new(wd, keys).unwrap();
     for schema in AssetSchema::VALUES {
