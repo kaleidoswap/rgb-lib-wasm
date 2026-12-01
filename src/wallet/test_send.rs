@@ -18,9 +18,7 @@ use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
-    AssetFilter, AssignmentsCollection, Balance, Online, Outpoint, ReceiveData, Recipient,
-    RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer, TransferScope,
-    Unspent, Wallet, WalletData,
+    AssetFilter, AssignmentsCollection, Balance, MediaInput, Online, Outpoint, ReceiveData, Recipient, RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData,
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
@@ -3331,4 +3329,117 @@ async fn min_confirmations() {
     settle_both(&mut r, &r_on, &mut s, &s_on).await;
     assert_eq!(transfer_of(&s, &rid).status, TransferStatus::Settled);
     assert_eq!(sent(&r, &txid).status, TransferStatus::Settled);
+}
+
+fn media_input(data: &[u8], mime: &str) -> MediaInput {
+    MediaInput {
+        bytes: data.to_vec(),
+        mime: s(mime),
+    }
+}
+
+/// The digest and MIME type of `media`.
+fn digest_mime(media: &crate::wallet::Media) -> (String, String) {
+    (media.digest.clone(), media.mime.clone())
+}
+
+#[wasm_bindgen_test]
+async fn uda_send_receive_settle() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 3).await;
+    let (mut b, b_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 1).await;
+    let uda = a
+        .issue_asset_uda(
+            s("UDA"),
+            s("Unique"),
+            None,
+            0,
+            Some(media_input(b"uda image", "image/png")),
+            vec![media_input(b"uda extra", "text/plain")],
+        )
+        .unwrap();
+    let issued = uda.token.clone().unwrap();
+
+    send(
+        &mut a,
+        &a_on,
+        &mut b,
+        &b_on,
+        &uda.asset_id,
+        Assignment::NonFungible,
+    )
+    .await;
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+
+    let received = b.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].asset_id, uda.asset_id);
+    assert_eq!(received[0].balance.settled, 1);
+    let token = received[0].token.clone().unwrap();
+    assert_eq!(
+        token.media.as_ref().map(digest_mime),
+        issued.media.as_ref().map(digest_mime)
+    );
+    assert_eq!(
+        token.attachments.get(&0).map(digest_mime),
+        issued.attachments.get(&0).map(digest_mime)
+    );
+    for data in [&b"uda image"[..], b"uda extra"] {
+        let digest = hex::encode(sha256_digest(data));
+        assert_eq!(b.get_media(&digest), Some(data.to_vec()));
+    }
+    assert_eq!(
+        a.get_asset_balance(uda.asset_id.clone()).unwrap().settled,
+        0
+    );
+
+    // the receiver can send the token back
+    send(
+        &mut b,
+        &b_on,
+        &mut a,
+        &a_on,
+        &uda.asset_id,
+        Assignment::NonFungible,
+    )
+    .await;
+    settle_both(&mut b, &b_on, &mut a, &a_on).await;
+    assert_eq!(
+        a.get_asset_balance(uda.asset_id.clone()).unwrap().settled,
+        1
+    );
+    assert_eq!(b.get_asset_balance(uda.asset_id).unwrap().settled, 0);
+}
+
+#[wasm_bindgen_test]
+async fn cfa_send_receive_settle() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 3).await;
+    let (mut b, b_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 1).await;
+    let cfa = a
+        .issue_asset_cfa(
+            s("Collectible"),
+            Some(s("details")),
+            0,
+            vec![AMOUNT],
+            Some(media_input(b"cfa image", "image/png")),
+        )
+        .unwrap();
+
+    send_and_settle(&mut a, &a_on, &mut b, &b_on, &cfa.asset_id, 100).await;
+
+    let received = b.list_assets(vec![AssetSchema::Cfa]).unwrap().cfa.unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].balance.settled, 100);
+    assert_eq!(received[0].issued_supply, AMOUNT);
+    assert_eq!(
+        received[0].media.as_ref().map(digest_mime),
+        cfa.media.as_ref().map(digest_mime)
+    );
+    let digest = hex::encode(sha256_digest(b"cfa image"));
+    assert_eq!(b.get_media(&digest), Some(b"cfa image".to_vec()));
+    assert_eq!(
+        a.get_asset_balance(cfa.asset_id).unwrap().settled,
+        AMOUNT - 100
+    );
 }

@@ -144,6 +144,43 @@ fn set_close_method(obj: &JsValue, close_method: &impl std::fmt::Debug) -> Resul
     Ok(())
 }
 
+/// Serialize to JsValue as [`to_js`] does, with maps as plain objects (e.g. the attachments of a
+/// UDA token).
+fn to_js_objects<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_large_number_types_as_bigints(true)
+        .serialize_maps_as_objects(true);
+    val.serialize(&serializer)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Parse a `{ bytes: Uint8Array, mime: string }` media.
+fn js_to_media_input(value: &JsValue) -> Result<rgb_lib_wasm::wallet::MediaInput, JsValue> {
+    let bytes = js_sys::Reflect::get(value, &"bytes".into())?;
+    if !bytes.is_instance_of::<js_sys::Uint8Array>() && !js_sys::Array::is_array(&bytes) {
+        return Err(JsValue::from_str(
+            "Invalid media: bytes must be a Uint8Array",
+        ));
+    }
+    let mime = js_sys::Reflect::get(value, &"mime".into())?
+        .as_string()
+        .ok_or_else(|| JsValue::from_str("Invalid media: mime must be a string"))?;
+    Ok(rgb_lib_wasm::wallet::MediaInput {
+        bytes: js_sys::Uint8Array::new(&bytes).to_vec(),
+        mime,
+    })
+}
+
+/// Parse an optional media: `null` or `undefined` give `None`.
+fn js_to_media_input_opt(
+    value: &JsValue,
+) -> Result<Option<rgb_lib_wasm::wallet::MediaInput>, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    js_to_media_input(value).map(Some)
+}
+
 /// Convert an exported contract to `{ contract: Uint8Array, media: Uint8Array[] }`.
 pub fn exported_contract_to_js(
     exported: &rgb_lib_wasm::wallet::ExportedContract,
@@ -501,6 +538,77 @@ impl WasmWallet {
             .issue_asset_nia(ticker.to_string(), name.to_string(), precision, amounts)
             .map_err(js_err)?;
         to_js(&asset)
+    }
+
+    /// Issue a new UDA (Unique Digital Asset).
+    ///
+    /// `media_js` is `{ bytes: Uint8Array, mime: string }` or `null`, `attachments_js` an array of
+    /// them (at most 20).
+    #[wasm_bindgen(js_name = "issueAssetUda")]
+    pub fn issue_asset_uda(
+        &self,
+        ticker: &str,
+        name: &str,
+        details: Option<String>,
+        precision: u8,
+        media_js: JsValue,
+        attachments_js: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let media = js_to_media_input_opt(&media_js)?;
+        if !js_sys::Array::is_array(&attachments_js) {
+            return Err(JsValue::from_str("Invalid attachments: expected an array"));
+        }
+        let attachments = js_sys::Array::from(&attachments_js)
+            .iter()
+            .map(|a| js_to_media_input(&a))
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        let asset = self
+            .inner
+            .borrow_mut()
+            .issue_asset_uda(
+                ticker.to_string(),
+                name.to_string(),
+                details,
+                precision,
+                media,
+                attachments,
+            )
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        to_js_objects(&asset)
+    }
+
+    /// Issue a new CFA (Collectible Fungible Asset).
+    ///
+    /// `amounts_js` is a JS array of u64 values, `media_js` is
+    /// `{ bytes: Uint8Array, mime: string }` or `null`.
+    #[wasm_bindgen(js_name = "issueAssetCfa")]
+    pub fn issue_asset_cfa(
+        &self,
+        name: &str,
+        details: Option<String>,
+        precision: u8,
+        amounts_js: JsValue,
+        media_js: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let amounts: Vec<u64> = serde_wasm_bindgen::from_value(amounts_js)
+            .map_err(|e| JsValue::from_str(&format!("Invalid amounts array: {e}")))?;
+        let media = js_to_media_input_opt(&media_js)?;
+        let asset = self
+            .inner
+            .borrow_mut()
+            .issue_asset_cfa(name.to_string(), details, precision, amounts, media)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        to_js_objects(&asset)
+    }
+
+    /// Return the bytes of the media with the given hex digest, or `null` if the wallet does not
+    /// have them.
+    #[wasm_bindgen(js_name = "getMedia")]
+    pub fn get_media(&self, digest: &str) -> JsValue {
+        match self.inner.borrow().get_media(digest) {
+            Some(bytes) => js_sys::Uint8Array::from(&bytes[..]).into(),
+            None => JsValue::NULL,
+        }
     }
 
     /// Issue a new IFA (Inflatable Fungible Asset).

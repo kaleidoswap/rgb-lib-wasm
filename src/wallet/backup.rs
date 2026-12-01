@@ -1168,6 +1168,38 @@ mod tests {
         }
     }
 
+    // The backup, which VSS shares, carries the tokens of UDA assets and their media.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn backup_payload_keeps_tokens_and_media() {
+        use crate::AssetSchema;
+        use crate::keys::generate_keys;
+        use crate::wallet::offline::test_wallet::{issue_uda_and_cfa, issuing_wallet};
+
+        let keys = generate_keys(
+            crate::BitcoinNetwork::Regtest,
+            crate::WitnessVersion::Taproot,
+        );
+        let mut wallet = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
+        let (uda, cfa) = issue_uda_and_cfa(&mut wallet);
+        let payload_json = wallet.serialize_backup_payload().unwrap();
+
+        let mut restored = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
+        restored.restore_payload(&payload_json).unwrap();
+        assert_eq!(
+            restored.list_assets(vec![]).unwrap(),
+            wallet.list_assets(vec![]).unwrap()
+        );
+        for asset_id in [uda.asset_id, cfa.asset_id] {
+            assert_eq!(
+                restored.get_asset_metadata(asset_id.clone()).unwrap(),
+                wallet.get_asset_metadata(asset_id).unwrap()
+            );
+        }
+        assert_eq!(restored.media, wallet.media);
+        assert_eq!(restored.media.len(), 4);
+    }
+
     // A wallet with one transfer, its artifacts and received data.
     #[cfg(feature = "esplora")]
     #[cfg(not(target_arch = "wasm32"))]

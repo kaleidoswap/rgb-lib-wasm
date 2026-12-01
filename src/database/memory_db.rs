@@ -2,7 +2,7 @@
 #![allow(clippy::derivable_impls)]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,22 @@ pub struct DbMedia {
 pub struct DbMediaActMod {
     pub digest: ActiveValue<String>,
     pub mime: ActiveValue<String>,
+}
+
+/// The token of a UDA asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbToken {
+    pub asset_id: String,
+    pub index: u32,
+    pub ticker: Option<String>,
+    pub name: Option<String>,
+    pub details: Option<String>,
+    pub embedded_media: bool,
+    pub reserves: bool,
+    /// Index of the primary media in the media table
+    pub media_idx: Option<i32>,
+    /// Index in the media table of each attachment, by attachment ID
+    pub attachments: BTreeMap<u8, i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +640,9 @@ pub struct InMemoryDb {
     /// Recipient IDs of the witness receives of pre-signed purchases
     #[serde(default)]
     presigned_receives: RefCell<Vec<String>>,
+    /// Tokens of the UDA assets
+    #[serde(default)]
+    tokens: RefCell<Vec<DbToken>>,
 }
 
 impl InMemoryDb {
@@ -660,6 +679,7 @@ impl InMemoryDb {
             presigned_offers,
             presigned_reserved,
             presigned_receives,
+            tokens,
         } = saved;
         self.txos.replace(txos.into_inner());
         self.next_txo_idx.replace(next_txo_idx.into_inner());
@@ -706,6 +726,7 @@ impl InMemoryDb {
             .replace(presigned_reserved.into_inner());
         self.presigned_receives
             .replace(presigned_receives.into_inner());
+        self.tokens.replace(tokens.into_inner());
     }
 
     pub fn new() -> Self {
@@ -740,6 +761,7 @@ impl InMemoryDb {
             presigned_offers: RefCell::new(Vec::new()),
             presigned_reserved: RefCell::new(Vec::new()),
             presigned_receives: RefCell::new(Vec::new()),
+            tokens: RefCell::new(Vec::new()),
         }
     }
 
@@ -1555,6 +1577,25 @@ impl InMemoryDb {
 
     pub(crate) fn iter_media(&self) -> Result<Vec<DbMedia>, InternalError> {
         Ok(self.media.borrow().clone())
+    }
+
+    /// Insert the token of an asset, or replace the one the asset has.
+    pub(crate) fn set_token(&self, token: DbToken) {
+        let mut tokens = self.tokens.borrow_mut();
+        tokens.retain(|t| t.asset_id != token.asset_id);
+        tokens.push(token);
+    }
+
+    pub(crate) fn get_token(&self, asset_id: &str) -> Option<DbToken> {
+        self.tokens
+            .borrow()
+            .iter()
+            .find(|t| t.asset_id == asset_id)
+            .cloned()
+    }
+
+    pub(crate) fn iter_tokens(&self) -> Vec<DbToken> {
+        self.tokens.borrow().clone()
     }
 
     pub(crate) fn iter_pending_witness_scripts(

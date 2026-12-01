@@ -669,7 +669,7 @@ pub(crate) fn genesis_reject_list_source_validated(
             .map(RejectListUrl::from_strict_serialized)
             .transpose()
             .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
-        AssetSchema::Nia => Ok(None),
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => Ok(None),
     };
     source.map_err(|e| Error::Internal {
         details: format!("invalid reject list in a validated genesis: {e}"),
