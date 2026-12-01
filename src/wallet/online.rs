@@ -5493,7 +5493,10 @@ impl Wallet {
         if let Some(bound) = buy.txid.as_deref()
             && bound != txid
         {
-            warn!(self.logger, "Swap receive got a consignment for another TX: holding it");
+            warn!(
+                self.logger,
+                "Swap receive got a consignment for another TX: holding it"
+            );
             return Ok(Some(None));
         }
         if buy.accepted {
@@ -5533,7 +5536,10 @@ impl Wallet {
         if buy.txid.as_deref() == Some(txid.as_str())
             && self.indexer().get_tx_confirmations(&txid).await?.is_some()
         {
-            info!(self.logger, "Swap TX found on-chain before this wallet's ACK");
+            info!(
+                self.logger,
+                "Swap TX found on-chain before this wallet's ACK"
+            );
             updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
             return Ok(Some(Some(
                 self.database

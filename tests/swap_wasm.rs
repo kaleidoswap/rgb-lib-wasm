@@ -248,7 +248,11 @@ async fn swap(
     // 7. the seller sees the ACK
     refresh(seller, online).await;
     let synced = seller.sync_swap_sales(online.clone()).await.unwrap();
-    assert!(synced.iter().any(|s| s.txid == sale.txid && s.stage == SwapSaleStage::Done));
+    assert!(
+        synced
+            .iter()
+            .any(|s| s.txid == sale.txid && s.stage == SwapSaleStage::Done)
+    );
 
     settle(buyer, buyer_online, std::slice::from_ref(&rid)).await;
     full_sync(seller, online).await;
@@ -372,7 +376,10 @@ async fn test_swap_cancel() {
         .unwrap();
     assert_eq!(cancelled.stage, SwapSaleStage::Cancelled);
     assert_eq!(
-        seller.get_asset_balance(asset_id.clone()).unwrap().spendable,
+        seller
+            .get_asset_balance(asset_id.clone())
+            .unwrap()
+            .spendable,
         AMOUNT
     );
     // the buyer leaves before signing: coins released

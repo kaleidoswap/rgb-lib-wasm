@@ -112,13 +112,15 @@ impl Wallet {
             return Err(swap_refused("the price must be more than zero"));
         }
         if recipient.assignment != Assignment::Fungible(amount) {
-            return Err(swap_refused("the invoice must ask for exactly the amount sold"));
+            return Err(swap_refused(
+                "the invoice must ask for exactly the amount sold",
+            ));
         }
         let (draft, _) = parse_psbt_bytes(&draft_psbt)?;
         let op = parse_outpoint(&seal_outpoint)?;
         let bdk_op: BdkOutPoint = op.clone().into();
-        let payout =
-            ScriptBuf::from_hex(payout_script.trim()).map_err(|_| swap_refused("bad payout script"))?;
+        let payout = ScriptBuf::from_hex(payout_script.trim())
+            .map_err(|_| swap_refused("bad payout script"))?;
         if !self.bdk_wallet.is_mine(payout.clone()) {
             return Err(swap_refused("the payout script is not this wallet's"));
         }
@@ -180,10 +182,9 @@ impl Wallet {
                 "that output holds {seal_amount}, the sale is {amount}"
             )));
         }
-        let utxo = self
-            .bdk_wallet
-            .get_utxo(bdk_op)
-            .ok_or_else(|| swap_refused("the wallet does not have that output: sync and try again"))?;
+        let utxo = self.bdk_wallet.get_utxo(bdk_op).ok_or_else(|| {
+            swap_refused("the wallet does not have that output: sync and try again")
+        })?;
         if utxo.keychain != KeychainKind::External || !utxo.chain_position.is_confirmed() {
             return Err(swap_refused(
                 "that output is not a confirmed output of the colored side",
@@ -231,7 +232,10 @@ impl Wallet {
             &mut recipient_vout,
             false,
         )?;
-        if !matches!(local_recipient.local_recipient_data, LocalRecipientData::Blind(_)) {
+        if !matches!(
+            local_recipient.local_recipient_data,
+            LocalRecipientData::Blind(_)
+        ) {
             return Err(swap_refused("the buyer must receive on a blinded seal"));
         }
         let invoice_expiration = local_recipient
@@ -298,18 +302,25 @@ impl Wallet {
         drop(runtime);
         if prepared?.is_none() {
             self.transfer_artifacts.remove(&key);
-            return Err(swap_refused("part of this asset is on its issuer's reject list"));
+            return Err(swap_refused(
+                "part of this asset is on its issuer's reject list",
+            ));
         }
 
         // the colouring may only fill the commitment
         let mut expected = draft.unsigned_tx.clone();
-        expected.output[SWAP_COMMITMENT_VOUT].script_pubkey =
-            psbt.unsigned_tx.output[SWAP_COMMITMENT_VOUT].script_pubkey.clone();
+        expected.output[SWAP_COMMITMENT_VOUT].script_pubkey = psbt.unsigned_tx.output
+            [SWAP_COMMITMENT_VOUT]
+            .script_pubkey
+            .clone();
         if expected != psbt.unsigned_tx
             || !psbt.unsigned_tx.output[SWAP_COMMITMENT_VOUT]
                 .script_pubkey
                 .is_op_return()
-            || psbt.unsigned_tx.output[SWAP_COMMITMENT_VOUT].script_pubkey.len() != 34
+            || psbt.unsigned_tx.output[SWAP_COMMITMENT_VOUT]
+                .script_pubkey
+                .len()
+                != 34
         {
             self.transfer_artifacts.remove(&key);
             return Err(Error::Internal {
@@ -317,13 +328,16 @@ impl Wallet {
             });
         }
         let txid = psbt.unsigned_tx.compute_txid().to_string();
-        let mut artifacts = self
-            .transfer_artifacts
-            .remove(&key)
-            .ok_or_else(|| Error::Internal {
-                details: s!("the draft was coloured without artifacts"),
-            })?;
-        let batch_info = artifacts.batch_info.as_mut().ok_or(InternalError::Unexpected)?;
+        let mut artifacts =
+            self.transfer_artifacts
+                .remove(&key)
+                .ok_or_else(|| Error::Internal {
+                    details: s!("the draft was coloured without artifacts"),
+                })?;
+        let batch_info = artifacts
+            .batch_info
+            .as_mut()
+            .ok_or(InternalError::Unexpected)?;
         batch_info.operation_secret_key = Some(operation_sk.to_bytes().to_vec());
         batch_info.sender_transport_endpoint = Some(sender_transport_endpoint);
         batch_info.unsigned_psbt = Some(psbt.serialize());
@@ -380,7 +394,11 @@ impl Wallet {
     /// Sign the seal input of a coloured sale and post the consignment to the buyer's proxy. The
     /// buyer can complete the TX from now on: the seal stays reserved until the swap goes out or
     /// is cancelled on-chain. Returns the sale with `maker_signed_psbt`.
-    pub async fn swap_sale_publish(&mut self, online: Online, txid: String) -> Result<SwapSale, Error> {
+    pub async fn swap_sale_publish(
+        &mut self,
+        online: Online,
+        txid: String,
+    ) -> Result<SwapSale, Error> {
         self.check_online(online)?;
         let cp = self.checkpoint("swap_sale_publish");
         let res = self._swap_sale_publish(txid).await;
@@ -420,7 +438,10 @@ impl Wallet {
             .transfer_artifacts
             .get(&txid)
             .ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
-        let info = artifacts.batch_info.clone().ok_or(InternalError::Unexpected)?;
+        let info = artifacts
+            .batch_info
+            .clone()
+            .ok_or(InternalError::Unexpected)?;
         let mut asset_infos = artifacts.asset_infos.clone();
         let seed: [u8; 32] = info
             .operation_secret_key
@@ -484,7 +505,9 @@ impl Wallet {
         buyer_signed_psbt: String,
     ) -> Result<SwapCommit, Error> {
         let cp = self.checkpoint("swap_sale_commit");
-        let res = self._swap_sale_commit(online, txid, buyer_signed_psbt).await;
+        let res = self
+            ._swap_sale_commit(online, txid, buyer_signed_psbt)
+            .await;
         self.commit(cp, res, |_| false).await
     }
 
@@ -558,7 +581,11 @@ impl Wallet {
     /// is out: the transfer is failed (revoking the TX on the sender proxy), the sale becomes
     /// `Cancelling` and the next send of the asset may spend the seal; send the tokens to this
     /// wallet to end it. The buyer can still complete the swap until that send confirms.
-    pub async fn swap_sale_cancel(&mut self, online: Online, txid: String) -> Result<SwapSale, Error> {
+    pub async fn swap_sale_cancel(
+        &mut self,
+        online: Online,
+        txid: String,
+    ) -> Result<SwapSale, Error> {
         self.check_online(online)?;
         let cp = self.checkpoint("swap_sale_cancel");
         let res = self._swap_sale_cancel(txid).await;
@@ -618,7 +645,11 @@ impl Wallet {
         let mut changed = vec![];
         for mut sale in live {
             let swap_txid = Txid::from_str(&sale.txid).map_err(|_| InternalError::Unexpected)?;
-            let known = self.indexer().get_tx_confirmations(&sale.txid).await?.is_some();
+            let known = self
+                .indexer()
+                .get_tx_confirmations(&sale.txid)
+                .await?
+                .is_some();
             if known {
                 if let Some(wallet_tx) = self.bdk_wallet.get_tx(swap_txid)
                     && let Some(artifacts) = self.transfer_artifacts.get_mut(&sale.txid)
@@ -757,12 +788,7 @@ impl Wallet {
         let mut tx_builder = self.bdk_wallet.build_tx();
         tx_builder
             .unspendable(unspendable)
-            .add_foreign_utxo_with_sequence(
-                seal_op,
-                seal_input,
-                Weight::from_wu(66),
-                Sequence::MAX,
-            )
+            .add_foreign_utxo_with_sequence(seal_op, seal_input, Weight::from_wu(66), Sequence::MAX)
             .map_err(|e| Error::Internal {
                 details: e.to_string(),
             })?
@@ -798,7 +824,10 @@ impl Wallet {
             },
         })?;
         if draft.unsigned_tx.input[SWAP_SEAL_INDEX].previous_output != seal_op
-            || draft.unsigned_tx.output[SWAP_COMMITMENT_VOUT].script_pubkey.as_bytes() != [0x6a]
+            || draft.unsigned_tx.output[SWAP_COMMITMENT_VOUT]
+                .script_pubkey
+                .as_bytes()
+                != [0x6a]
         {
             return Err(Error::Internal {
                 details: s!("the draft does not have the swap layout"),
@@ -872,7 +901,9 @@ impl Wallet {
             || seal_in.tap_key_sig.is_some()
             || !seal_in.partial_sigs.is_empty()
         {
-            return Err(swap_refused("the PSBT to sign must not carry the seller's signature"));
+            return Err(swap_refused(
+                "the PSBT to sign must not carry the seller's signature",
+            ));
         }
         let txid = coloured.unsigned_tx.compute_txid().to_string();
         let info = buy
@@ -908,7 +939,8 @@ impl Wallet {
             }),
         )?;
         if (1..psbt.inputs.len()).any(|i| {
-            psbt.inputs[i].final_script_witness.is_none() && psbt.inputs[i].final_script_sig.is_none()
+            psbt.inputs[i].final_script_witness.is_none()
+                && psbt.inputs[i].final_script_sig.is_none()
         }) {
             return Err(swap_refused("the wallet could not sign its inputs"));
         }
@@ -930,7 +962,11 @@ impl Wallet {
 
     /// Buyer: leave a swap before signing: the receive is failed and the coins released. After
     /// signing the seller can complete the TX: spend one of the coins to end it.
-    pub async fn swap_buy_cancel(&mut self, online: Online, recipient_id: String) -> Result<(), Error> {
+    pub async fn swap_buy_cancel(
+        &mut self,
+        online: Online,
+        recipient_id: String,
+    ) -> Result<(), Error> {
         self.check_online(online.clone())?;
         let buy = self
             .get_swap_buy(&recipient_id)
@@ -941,7 +977,10 @@ impl Wallet {
             ));
         }
         if let Some(draft) = buy.draft_psbt.as_deref() {
-            let draft_txid = Psbt::from_str(draft)?.unsigned_tx.compute_txid().to_string();
+            let draft_txid = Psbt::from_str(draft)?
+                .unsigned_tx
+                .compute_txid()
+                .to_string();
             if let Some(row) = self.database.get_wallet_transaction_by_txid(&draft_txid)? {
                 self.database.del_wallet_transaction(row.idx)?;
             }
@@ -966,4 +1005,3 @@ impl Wallet {
         Ok(())
     }
 }
-

@@ -2544,7 +2544,11 @@ impl WasmWallet {
     /// Seller: sign the seal input and post the consignment to the buyer's proxy. From now on the
     /// buyer can complete the TX.
     #[wasm_bindgen(js_name = "swapSalePublish", unchecked_return_type = "SwapSale")]
-    pub async fn swap_sale_publish(&self, online: JsValue, txid: String) -> Result<JsValue, JsValue> {
+    pub async fn swap_sale_publish(
+        &self,
+        online: JsValue,
+        txid: String,
+    ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let mut wallet = self.inner.borrow_mut();
         let sale = wallet
@@ -2575,10 +2579,17 @@ impl WasmWallet {
     /// Seller: cancel a sale. A published one becomes "Cancelling": send its tokens to this
     /// wallet to end it.
     #[wasm_bindgen(js_name = "swapSaleCancel", unchecked_return_type = "SwapSale")]
-    pub async fn swap_sale_cancel(&self, online: JsValue, txid: String) -> Result<JsValue, JsValue> {
+    pub async fn swap_sale_cancel(
+        &self,
+        online: JsValue,
+        txid: String,
+    ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let mut wallet = self.inner.borrow_mut();
-        let sale = wallet.swap_sale_cancel(online, txid).await.map_err(js_err)?;
+        let sale = wallet
+            .swap_sale_cancel(online, txid)
+            .await
+            .map_err(js_err)?;
         to_js(&sale)
     }
 
@@ -2596,7 +2607,10 @@ impl WasmWallet {
         to_js(&self.inner.borrow().list_swap_sales())
     }
 
-    #[wasm_bindgen(js_name = "getSwapSale", unchecked_return_type = "SwapSale | undefined")]
+    #[wasm_bindgen(
+        js_name = "getSwapSale",
+        unchecked_return_type = "SwapSale | undefined"
+    )]
     pub fn get_swap_sale(&self, txid: String) -> Result<JsValue, JsValue> {
         match self.inner.borrow().get_swap_sale(txid) {
             Some(s) => to_js(&s),
@@ -2705,7 +2719,11 @@ impl WasmWallet {
 
     /// Buyer: leave a swap before signing (fails the receive, releases the coins).
     #[wasm_bindgen(js_name = "swapBuyCancel")]
-    pub async fn swap_buy_cancel(&self, online: JsValue, recipient_id: String) -> Result<(), JsValue> {
+    pub async fn swap_buy_cancel(
+        &self,
+        online: JsValue,
+        recipient_id: String,
+    ) -> Result<(), JsValue> {
         let online = js_to_online(online)?;
         let mut wallet = self.inner.borrow_mut();
         wallet

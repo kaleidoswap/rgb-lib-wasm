@@ -23,8 +23,8 @@
 
 use super::*;
 
-use bdk_wallet::bitcoin::{Sequence, Witness, consensus::serialize, hex::FromHex};
 use base64::{Engine as _, engine::general_purpose};
+use bdk_wallet::bitcoin::{Sequence, Witness, consensus::serialize, hex::FromHex};
 
 use crate::encryption::{sha256_digest, sign_ed25519, verify_ed25519, verifying_key_from_bytes};
 
@@ -245,13 +245,22 @@ pub(crate) fn check_swap_draft(
     if draft.inputs.len() != tx.input.len() || draft.outputs.len() != tx.output.len() {
         return Err(swap_refused("malformed PSBT"));
     }
-    if tx.input.iter().skip(1).any(|i| is_own_outpoint(&i.previous_output)) {
-        return Err(swap_refused("the draft spends another output of this wallet"));
+    if tx
+        .input
+        .iter()
+        .skip(1)
+        .any(|i| is_own_outpoint(&i.previous_output))
+    {
+        return Err(swap_refused(
+            "the draft spends another output of this wallet",
+        ));
     }
     if let Some(wu) = &draft.inputs[SWAP_SEAL_INDEX].witness_utxo
         && wu != side.seal_txout
     {
-        return Err(swap_refused("the draft describes the listed output wrongly"));
+        return Err(swap_refused(
+            "the draft describes the listed output wrongly",
+        ));
     }
     if tx.lock_time != bdk_wallet::bitcoin::absolute::LockTime::ZERO
         || tx.input.iter().any(|i| i.sequence != Sequence::MAX)
@@ -353,7 +362,9 @@ pub(crate) fn combine_swap_psbts(
         || seal_in.tap_key_sig.is_some()
         || !seal_in.partial_sigs.is_empty()
     {
-        return Err(swap_refused("the buyer PSBT carries a signature for the seal input"));
+        return Err(swap_refused(
+            "the buyer PSBT carries a signature for the seal input",
+        ));
     }
     let mut full = coloured.clone();
     full.inputs[SWAP_SEAL_INDEX] = maker_signed.inputs[SWAP_SEAL_INDEX].clone();
@@ -421,7 +432,10 @@ impl Wallet {
             .into_iter()
             .find(|t| t.incoming && t.recipient_id.as_deref() == Some(recipient_id.as_str()))
             .ok_or_else(|| swap_refused("no receive of this wallet with that recipient ID"))?;
-        if !matches!(transfer.recipient_type, Some(RecipientTypeFull::Blind { .. })) {
+        if !matches!(
+            transfer.recipient_type,
+            Some(RecipientTypeFull::Blind { .. })
+        ) {
             return Err(swap_refused("only a blind receive can be held for a swap"));
         }
         let buy = SwapBuy {
@@ -442,7 +456,10 @@ impl Wallet {
     }
 
     /// What the held consignment of a swap receive delivers. `None` until a refresh validated it.
-    pub fn swap_receive_info(&self, recipient_id: String) -> Result<Option<SwapReceiveInfo>, Error> {
+    pub fn swap_receive_info(
+        &self,
+        recipient_id: String,
+    ) -> Result<Option<SwapReceiveInfo>, Error> {
         Ok(self
             .get_swap_buy(&recipient_id)
             .ok_or_else(|| swap_refused("not a swap receive"))?
@@ -645,7 +662,13 @@ mod tests {
         d.inputs.swap(0, 1);
         assert!(check(&d, false).is_err());
         // a second OP_RETURN
-        assert!(check(&draft(vec![out(ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x00]), 0)]), false).is_err());
+        assert!(
+            check(
+                &draft(vec![out(ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x00]), 0)]),
+                false
+            )
+            .is_err()
+        );
         // output 0 not an empty OP_RETURN
         let mut d = draft(vec![]);
         d.unsigned_tx.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x00]);

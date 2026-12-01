@@ -744,10 +744,7 @@ impl InMemoryDb {
     /// Insert the held receive, or replace the one with the same recipient ID.
     pub(crate) fn upsert_swap_buy(&self, buy: crate::wallet::swap::SwapBuy) {
         let mut buys = self.swap_buys.borrow_mut();
-        match buys
-            .iter_mut()
-            .find(|b| b.recipient_id == buy.recipient_id)
-        {
+        match buys.iter_mut().find(|b| b.recipient_id == buy.recipient_id) {
             Some(existing) => *existing = buy,
             None => buys.push(buy),
         }
