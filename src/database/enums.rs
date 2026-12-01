@@ -5,6 +5,10 @@ use super::*;
 pub enum AssetSchema {
     /// NIA schema
     Nia = 1,
+    /// UDA schema
+    Uda = 2,
+    /// CFA schema
+    Cfa = 3,
     /// IFA schema
     Ifa = 4,
     /// BFA schema
@@ -23,6 +27,8 @@ impl TryFrom<String> for AssetSchema {
     fn try_from(schema_id: String) -> Result<Self, Self::Error> {
         Ok(match &schema_id[..] {
             SCHEMA_ID_NIA => AssetSchema::Nia,
+            SCHEMA_ID_UDA => AssetSchema::Uda,
+            SCHEMA_ID_CFA => AssetSchema::Cfa,
             SCHEMA_ID_IFA => AssetSchema::Ifa,
             SCHEMA_ID_BFA => AssetSchema::Bfa,
             _ => return Err(Error::UnknownRgbSchema { schema_id }),
@@ -39,11 +45,14 @@ impl TryFrom<SchemaId> for AssetSchema {
 }
 
 impl AssetSchema {
-    pub(crate) const VALUES: [Self; NUM_KNOWN_SCHEMAS] = [Self::Nia, Self::Ifa, Self::Bfa];
+    pub(crate) const VALUES: [Self; NUM_KNOWN_SCHEMAS] =
+        [Self::Nia, Self::Uda, Self::Cfa, Self::Ifa, Self::Bfa];
 
     fn from_schema_id_str(schema_id: String) -> Result<Self, Error> {
         Ok(match &schema_id[..] {
             SCHEMA_ID_NIA => AssetSchema::Nia,
+            SCHEMA_ID_UDA => AssetSchema::Uda,
+            SCHEMA_ID_CFA => AssetSchema::Cfa,
             SCHEMA_ID_IFA => AssetSchema::Ifa,
             SCHEMA_ID_BFA => AssetSchema::Bfa,
             _ => return Err(Error::UnknownRgbSchema { schema_id }),
@@ -58,6 +67,8 @@ impl AssetSchema {
     pub(crate) fn schema(&self) -> Schema {
         match self {
             Self::Nia => NonInflatableAsset::schema(),
+            Self::Uda => UniqueDigitalAsset::schema(),
+            Self::Cfa => CollectibleFungibleAsset::schema(),
             Self::Ifa => InflatableFungibleAsset::schema(),
             Self::Bfa => BridgedFungibleAsset::schema(),
         }
@@ -66,8 +77,8 @@ impl AssetSchema {
     /// Whether the schema has state the given concrete `assignment` can refer to.
     pub(crate) fn supports_assignment(&self, assignment: &Assignment) -> bool {
         match assignment {
-            Assignment::Fungible(_) => true,
-            Assignment::NonFungible => false,
+            Assignment::Fungible(_) => !matches!(self, Self::Uda),
+            Assignment::NonFungible => matches!(self, Self::Uda),
             Assignment::InflationRight(_) => matches!(self, Self::Ifa),
             Assignment::LinkRight => matches!(self, Self::Ifa | Self::Bfa),
             Assignment::MintRight => matches!(self, Self::Bfa),
@@ -91,20 +102,20 @@ impl AssetSchema {
     pub(crate) fn supports_link(&self) -> bool {
         match self {
             Self::Ifa | Self::Bfa => true,
-            Self::Nia => false,
+            Self::Nia | Self::Uda | Self::Cfa => false,
         }
     }
 
     pub(crate) fn supports_mint(&self) -> bool {
         match self {
             Self::Bfa => true,
-            Self::Nia | Self::Ifa => false,
+            Self::Nia | Self::Uda | Self::Cfa | Self::Ifa => false,
         }
     }
 
     pub(crate) fn allowed_on_mainnet(&self) -> bool {
         match self {
-            Self::Nia => true,
+            Self::Nia | Self::Uda | Self::Cfa => true,
             Self::Ifa | Self::Bfa => false,
         }
     }
@@ -112,6 +123,8 @@ impl AssetSchema {
     pub(crate) fn schema_rules(&self) -> SchemaRules {
         match self {
             Self::Nia => NonInflatableAsset::schema_rules(),
+            Self::Uda => UniqueDigitalAsset::schema_rules(),
+            Self::Cfa => CollectibleFungibleAsset::schema_rules(),
             Self::Ifa => InflatableFungibleAsset::schema_rules(),
             Self::Bfa => BridgedFungibleAsset::schema_rules(),
         }
@@ -120,14 +133,11 @@ impl AssetSchema {
     pub(crate) fn schema_definition(&self) -> SchemaDefinition {
         match self {
             Self::Nia => NonInflatableAsset::schema_definition(),
+            Self::Uda => UniqueDigitalAsset::schema_definition(),
+            Self::Cfa => CollectibleFungibleAsset::schema_definition(),
             Self::Ifa => InflatableFungibleAsset::schema_definition(),
             Self::Bfa => BridgedFungibleAsset::schema_definition(),
         }
-    }
-
-    pub(crate) fn import_schema_definition(&self, runtime: &mut RgbRuntime) -> Result<(), Error> {
-        runtime.import_schema_definition(self.schema_definition())?;
-        Ok(())
     }
 }
 
@@ -136,6 +146,8 @@ impl From<AssetSchema> for SchemaId {
         match asset_schema {
             AssetSchema::Ifa => SchemaId::from_str(SCHEMA_ID_IFA).unwrap(),
             AssetSchema::Nia => SchemaId::from_str(SCHEMA_ID_NIA).unwrap(),
+            AssetSchema::Uda => SchemaId::from_str(SCHEMA_ID_UDA).unwrap(),
+            AssetSchema::Cfa => SchemaId::from_str(SCHEMA_ID_CFA).unwrap(),
             AssetSchema::Bfa => SchemaId::from_str(SCHEMA_ID_BFA).unwrap(),
         }
     }

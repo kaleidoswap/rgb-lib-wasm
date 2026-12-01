@@ -173,7 +173,7 @@ use rgbinvoice::{AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, XCh
 use rgbstd::{
     Allocation, Amount, Assign, Assignments, ExposedSeal, GlobalStateType, Identity,
     KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, OwnedFraction, Precision,
-    Schema, SecretSeal, Transition, TransitionBundle, TransitionType, TypedAssigns,
+    Schema, SecretSeal, TokenIndex, Transition, TransitionBundle, TransitionType, TypedAssigns,
     containers::{
         Consignment, Contract, UniversalFile, ValidConsignment, ValidContract, ValidTransfer,
     },
@@ -194,8 +194,10 @@ use rgbstd::{
         dbc::Proof as _,
     },
     stl::{
-        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, MediaType, Name,
-        RejectListLocation, RejectListUrl, RicardianContract, Ticker, UnicodeTicker,
+        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details,
+        EmbeddedMedia as RgbEmbeddedMedia, MediaRegName, MediaType, Name,
+        ProofOfReserves as RgbProofOfReserves, RejectListLocation, RejectListUrl,
+        RicardianContract, Ticker, TokenData, UnicodeTicker,
     },
     txout::{BlindSeal, CloseMethod, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
     validation::{
@@ -212,14 +214,15 @@ use rgbstd::{
     daggy::NodeIndex,
     validation::{OpsDag, Validity, Warning},
 };
-use schemata::{BfaWrapper, IfaWrapper, NiaWrapper};
+use schemata::{BfaWrapper, CfaWrapper, IfaWrapper, NiaWrapper, UdaWrapper};
 use schemata::{
-    BridgedFungibleAsset, GS_BRIDGE_LOCATION, GS_BURN_REASON, GS_BURNED_ASSET, GS_BURNED_INFLATION,
-    GS_DETAILS, GS_ISSUED_SUPPLY, GS_LINKED_FROM_CONTRACT, GS_LINKED_TO_CONTRACT, GS_MAX_SUPPLY,
-    GS_NAME, GS_NOMINAL, GS_PRECISION, GS_REJECT_LIST, GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER,
-    InflatableFungibleAsset, MS_ALLOWED_INFLATION, MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET,
-    OS_INFLATION, OS_LINK, OS_MINT, TS_BURN, TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE,
-    TS_TRANSFER, TS_TRANSFER_INFLATION, TS_TRANSFER_LINK,
+    BridgedFungibleAsset, CollectibleFungibleAsset, GS_BRIDGE_LOCATION, GS_BURN_REASON,
+    GS_BURNED_ASSET, GS_BURNED_INFLATION, GS_DETAILS, GS_ISSUED_SUPPLY, GS_LINKED_FROM_CONTRACT,
+    GS_LINKED_TO_CONTRACT, GS_MAX_SUPPLY, GS_NAME, GS_NOMINAL, GS_PRECISION, GS_REJECT_LIST,
+    GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER, GS_TOKENS, InflatableFungibleAsset,
+    MS_ALLOWED_INFLATION, MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET, OS_INFLATION, OS_LINK,
+    OS_MINT, TS_BURN, TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE, TS_TRANSFER,
+    TS_TRANSFER_INFLATION, TS_TRANSFER_LINK, UniqueDigitalAsset,
 };
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -239,7 +242,7 @@ use zeroize::Zeroizing;
 use crate::database::{
     DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
     DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod,
-    DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbTransfer, DbTransferActMod,
+    DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbToken, DbTransfer, DbTransferActMod,
     DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
     DbTransportEndpointActMod, DbTxo,
 };
@@ -294,8 +297,8 @@ use crate::{
     wallet::{
         Balance, NUM_KNOWN_SCHEMAS, RGB_GLOBAL_BURN_REASON, RGB_GLOBAL_BURNED_ASSET,
         RGB_GLOBAL_BURNED_INFLATION, RGB_GLOBAL_ISSUED_SUPPLY, RGB_GLOBAL_LINKED_TO_CONTRACT,
-        RGB_METADATA_ALLOWED_INFLATION, RGB_METADATA_BEFORE_BLOCK, SCHEMA_ID_BFA, SCHEMA_ID_IFA,
-        SCHEMA_ID_NIA,
+        RGB_METADATA_ALLOWED_INFLATION, RGB_METADATA_BEFORE_BLOCK, SCHEMA_ID_BFA, SCHEMA_ID_CFA,
+        SCHEMA_ID_IFA, SCHEMA_ID_NIA, SCHEMA_ID_UDA,
     },
 };
 

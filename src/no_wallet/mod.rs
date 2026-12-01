@@ -174,12 +174,24 @@ impl Invoice {
                     });
                 }
             },
-            Some(AssetSchema::Nia) => {
+            Some(AssetSchema::Nia) | Some(AssetSchema::Cfa) => {
                 match (decoded.assignment_state, assignment_name.as_deref()) {
                     (Some(InvoiceState::Amount(v)), Some(RGB_STATE_ASSET_OWNER) | None) => {
                         Assignment::Fungible(v.value())
                     }
                     (None, Some(RGB_STATE_ASSET_OWNER) | None) => Assignment::Fungible(0),
+                    (_, _) => {
+                        return Err(Error::InvalidInvoice {
+                            details: s!("invalid assignment"),
+                        });
+                    }
+                }
+            }
+            Some(AssetSchema::Uda) => {
+                match (decoded.assignment_state, assignment_name.as_deref()) {
+                    (Some(InvoiceState::Data(_)) | None, Some(RGB_STATE_ASSET_OWNER) | None) => {
+                        Assignment::NonFungible
+                    }
                     (_, _) => {
                         return Err(Error::InvalidInvoice {
                             details: s!("invalid assignment"),

@@ -661,7 +661,14 @@ fn genesis_info(
     };
 
     let (name, ticker, details, precision) = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Ifa => {
+        AssetSchema::Cfa => {
+            let name: Name = global(contract_id, genesis, GS_NAME)?.ok_or(missing(GS_NAME))?;
+            let details: Option<Details> = global(contract_id, genesis, GS_DETAILS)?;
+            let precision: Precision =
+                global(contract_id, genesis, GS_PRECISION)?.ok_or(missing(GS_PRECISION))?;
+            (name, None, details, precision)
+        }
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Ifa => {
             let spec: AssetSpec =
                 global(contract_id, genesis, GS_NOMINAL)?.ok_or(missing(GS_NOMINAL))?;
             let ticker = spec.ticker.to_string();
@@ -681,22 +688,22 @@ fn genesis_info(
     // the supply, link, bridge and reject list globals of the schemas defining them. The issued
     // supply and the max supply are mandatory where they're defined, the others are optional
     let issued_supply: Option<Amount> = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa => {
             Some(global(contract_id, genesis, GS_ISSUED_SUPPLY)?.ok_or(missing(GS_ISSUED_SUPPLY))?)
         }
-        AssetSchema::Bfa => None,
+        AssetSchema::Uda | AssetSchema::Bfa => None,
     };
     let max_supply: Option<Amount> = match asset_schema {
         AssetSchema::Ifa => {
             Some(global(contract_id, genesis, GS_MAX_SUPPLY)?.ok_or(missing(GS_MAX_SUPPLY))?)
         }
-        AssetSchema::Nia | AssetSchema::Bfa => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa | AssetSchema::Bfa => None,
     };
     let linked_from_contract: Option<ContractId> = match asset_schema {
         AssetSchema::Ifa | AssetSchema::Bfa => {
             global(contract_id, genesis, GS_LINKED_FROM_CONTRACT)?
         }
-        AssetSchema::Nia => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => None,
     };
     let bridge_location = match asset_schema {
         AssetSchema::Bfa => Some(
@@ -709,7 +716,7 @@ fn genesis_info(
                 })?
                 .into(),
         ),
-        AssetSchema::Nia | AssetSchema::Ifa => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa | AssetSchema::Ifa => None,
     };
     let invalid_reject_list = |e: DeserializeError| Error::RgbInspection {
         details: format!("genesis of contract {contract_id}: invalid reject list global: {e}"),
@@ -732,12 +739,18 @@ fn genesis_info(
             .transpose()
             .map_err(invalid_reject_list)?
             .map(|url| RgbRejectListInfo::Url(url.to_string())),
-        AssetSchema::Nia => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => None,
     };
 
     // the media of the asset, read from the same fields the wallet extracts its attachments from
     let terms: ContractTerms = global(contract_id, genesis, GS_TERMS)?.ok_or(missing(GS_TERMS))?;
-    let media: Vec<RgbMediaInfo> = terms.media.iter().map(RgbMediaInfo::from).collect();
+    let mut media: Vec<RgbMediaInfo> = terms.media.iter().map(RgbMediaInfo::from).collect();
+    if matches!(asset_schema, AssetSchema::Uda) {
+        let token_data: TokenData =
+            global(contract_id, genesis, GS_TOKENS)?.ok_or(missing(GS_TOKENS))?;
+        media.extend(token_data.media.iter().map(RgbMediaInfo::from));
+        media.extend(token_data.attachments.values().map(RgbMediaInfo::from));
+    }
 
     Ok(RgbGenesisInfo {
         chain_net: genesis.chain_net.prefix().to_string(),
