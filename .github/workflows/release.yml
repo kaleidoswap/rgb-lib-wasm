@@ -88,7 +88,7 @@ jobs:
         run: |
           node -e "
             const pkg = require('./package.json');
-            pkg.name = '@kaleidorg/rgb-lib-wasm';
+            pkg.name = '@kaleidoswap/rgb-lib-wasm';
             pkg.version = process.env.VERSION;
             pkg.repository = { type: 'git', url: 'git+https://github.com/kaleidoswap/rgb-lib-wasm.git' };
             // wasm-pack does not list the inline JS snippets, which the bindings import.
@@ -138,7 +138,7 @@ jobs:
             ### Installation
 
             ```bash
-            npm install @kaleidorg/rgb-lib-wasm@${{ needs.verify.outputs.version }}
+            npm install @kaleidoswap/rgb-lib-wasm@${{ needs.verify.outputs.version }}
             ```
           draft: false
           prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
