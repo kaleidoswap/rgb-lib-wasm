@@ -247,6 +247,104 @@ struct SnapshotVersion {
     manifest: ManifestVersion,
 }
 
+/// Upgrade, in place, a snapshot written by the fork before it was rebased on upstream dev
+/// (`@kaleidoswap/rgb-lib-wasm` up to 1.0.0-ks.9), whose manifest has no version. Leave any
+/// other snapshot unchanged, and return whether it was upgraded.
+///
+/// The manifest gets the current version, and its `reuse_addresses` becomes
+/// `address_reuse_vanilla`. The DB gets the `reserved_txos` table the fork computed on the fly:
+/// the inputs of each begun vanilla operation (an `Initiated` wallet transaction) are reserved
+/// for it, and the inputs of each outgoing transfer not broadcast yet for its batch transfer. A
+/// colored operation begun but not ended has no batch transfer, so its inputs are not reserved:
+/// ending it still works, as it checks its inputs.
+pub(crate) fn upgrade_legacy_snapshot(json: &mut serde_json::Value) -> bool {
+    use serde_json::{Value, json};
+
+    let Some(manifest) = json.get_mut("manifest").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if manifest.contains_key("version") {
+        return false;
+    }
+    manifest.insert(
+        "version".to_string(),
+        json!(super::offline::WALLET_MANIFEST_VERSION),
+    );
+    let reuse = manifest
+        .remove("reuse_addresses")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    manifest
+        .entry("address_reuse_vanilla")
+        .or_insert(json!(reuse));
+    manifest
+        .entry("address_reuse_colored_auto")
+        .or_insert(json!(false));
+
+    let artifact_inputs = |txid: &str| -> Vec<Value> {
+        json.pointer(&format!("/transfer_artifacts/{txid}/inputs"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut reserved: Vec<Value> = vec![];
+    let reserve =
+        |reserved: &mut Vec<Value>, input: &Value, vanilla: Option<i64>, colored: Option<i64>| {
+            if reserved
+                .iter()
+                .any(|r| r["txid"] == input["txid"] && r["vout"] == input["vout"])
+            {
+                return;
+            }
+            reserved.push(json!({
+                "txid": input["txid"],
+                "vout": input["vout"],
+                "reserved_for_vanilla": vanilla,
+                "reserved_for_colored": colored,
+            }));
+        };
+    let db = &json["db"];
+    for wt in db["wallet_transactions"].as_array().into_iter().flatten() {
+        if wt["status"] == "Initiated" {
+            for input in wt["inputs"].as_array().into_iter().flatten() {
+                reserve(&mut reserved, input, wt["idx"].as_i64(), None);
+            }
+        }
+    }
+    let incoming_batches: std::collections::HashSet<i64> = db["asset_transfers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|at| {
+            let batch = at["batch_transfer_idx"].as_i64()?;
+            let at_idx = at["idx"].as_i64()?;
+            db["transfers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| t["asset_transfer_idx"].as_i64() == Some(at_idx) && t["incoming"] == true)
+                .then_some(batch)
+        })
+        .collect();
+    for bt in db["batch_transfers"].as_array().into_iter().flatten() {
+        let (Some(idx), Some(txid)) = (bt["idx"].as_i64(), bt["txid"].as_str()) else {
+            continue;
+        };
+        let not_broadcast = ["Initiated", "WaitingCounterparty", "WaitingBroadcast"]
+            .iter()
+            .any(|s| bt["status"] == *s);
+        if not_broadcast && !incoming_batches.contains(&idx) {
+            for input in artifact_inputs(txid) {
+                reserve(&mut reserved, &input, None, Some(idx));
+            }
+        }
+    }
+    if let Some(db) = json.get_mut("db").and_then(Value::as_object_mut) {
+        db.entry("reserved_txos").or_insert(Value::Array(reserved));
+    }
+    true
+}
+
 /// Decode a snapshot. Check the manifest version first, as rgb-lib does.
 pub(crate) fn decode_snapshot(json: &str) -> Result<WalletSnapshot, Error> {
     let decode_err = |e: serde_json::Error| Error::Database {
@@ -274,15 +372,228 @@ pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, E
             let json_str = js_val.as_string().ok_or_else(|| Error::Database {
                 details: "IndexedDB value is not a string".to_string(),
             })?;
-            Ok(Some(decode_snapshot(&json_str)?))
+            Ok(Some(decode_stored_snapshot(&json_str)?))
         }
         None => Ok(None),
     }
 }
 
+/// Decode a stored snapshot, upgrading one written by 1.0.0-ks.9 or older.
+pub(crate) fn decode_stored_snapshot(json: &str) -> Result<WalletSnapshot, Error> {
+    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| Error::Database {
+        details: format!("Deserialize error: {e}"),
+    })?;
+    if upgrade_legacy_snapshot(&mut value) {
+        return decode_snapshot(&value.to_string());
+    }
+    decode_snapshot(json)
+}
+
+/// The key under which 1.0.0-ks.9 and older saved the wallet in `wallet_dir`: the directory
+/// joined with the network.
+pub(crate) fn legacy_key_for(
+    wallet_dir: &std::path::Path,
+    bitcoin_network: crate::BitcoinNetwork,
+) -> String {
+    wallet_dir
+        .join(bitcoin_network.to_string())
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Load the snapshot of the wallet in `wallet_dir`, saved under `key`, else under its legacy key
+/// for one of `networks` (see [`legacy_key_for`]), upgraded. Return whether it came from a legacy
+/// key: the caller then saves it under `key`, leaving the legacy record in place.
+///
+/// More than one legacy snapshot (wallets of different networks) gives an error: the network
+/// picks the wallet.
+pub(crate) async fn load_wallet_snapshot(
+    key: &str,
+    wallet_dir: &std::path::Path,
+    networks: &[crate::BitcoinNetwork],
+) -> Result<(Option<WalletSnapshot>, bool), Error> {
+    if let Some(snapshot) = load_snapshot(key).await? {
+        return Ok((Some(snapshot), false));
+    }
+    let mut found = vec![];
+    for network in networks {
+        if let Some(snapshot) = load_snapshot(&legacy_key_for(wallet_dir, *network)).await? {
+            found.push(snapshot);
+        }
+    }
+    match found.len() {
+        0 => Ok((None, false)),
+        1 => Ok((found.pop(), true)),
+        _ => Err(Error::Database {
+            details: "wallets of several networks were saved under this directory: open the \
+                      one of a network with Wallet::new"
+                .to_string(),
+        }),
+    }
+}
+
+/// Store `json` under `key` as is, as an older version of the library did.
+#[cfg(all(test, target_arch = "wasm32"))]
+pub(crate) async fn put_raw(key: &str, json: &str) -> Result<(), String> {
+    let db = open_db().await?;
+    let tx = db
+        .transaction(&[STORE_NAME], idb::TransactionMode::ReadWrite)
+        .map_err(|e| format!("IndexedDB transaction error: {e:?}"))?;
+    let store = tx
+        .object_store(STORE_NAME)
+        .map_err(|e| format!("IndexedDB store error: {e:?}"))?;
+    store
+        .put(&JsValue::from_str(json), Some(&JsValue::from_str(key)))
+        .map_err(|e| format!("IndexedDB put error: {e:?}"))?
+        .await
+        .map_err(|e| format!("IndexedDB put error: {e:?}"))?;
+    tx.await
+        .map_err(|e| format!("IndexedDB commit error: {e:?}"))?;
+    Ok(())
+}
+
 /// Return true when the key holds a value. It does not decode the value.
 pub(crate) async fn snapshot_exists(key: &str) -> Result<bool, String> {
     Ok(load_value(key).await?.is_some())
+}
+
+#[cfg(all(test, feature = "esplora", not(target_arch = "wasm32")))]
+mod legacy_snapshot_tests {
+    use super::*;
+    use crate::wallet::{AssetFilter, TransferScope, Wallet};
+    use serde_json::Value;
+
+    /// A wallet saved by 1.0.0-ks.9 (NIA, UDA and CFA issued, a begun send of BTC), with what it
+    /// held then.
+    const KS9: &str = include_str!("../../tests/fixtures/ks9_wallet.json");
+
+    fn ks9() -> Value {
+        serde_json::from_str(KS9).unwrap()
+    }
+
+    fn open(fixture: &Value) -> Wallet {
+        let mut json = fixture["snapshot"].clone();
+        assert!(upgrade_legacy_snapshot(&mut json));
+        let snapshot = decode_snapshot(&json.to_string()).unwrap();
+        let mnemonic = fixture["mnemonic"].as_str().unwrap().to_string();
+        let (wallet_data, keys) = snapshot.manifest.clone().into_parts(
+            ":memory:".to_string(),
+            Some(zeroize::Zeroizing::new(mnemonic)),
+        );
+        let mut wallet = Wallet::build(wallet_data, keys).unwrap();
+        wallet.restore_from_snapshot(snapshot).unwrap();
+        wallet
+    }
+
+    #[test]
+    fn a_ks9_snapshot_does_not_decode_unless_upgraded() {
+        assert!(decode_snapshot(&ks9()["snapshot"].to_string()).is_err());
+    }
+
+    #[test]
+    fn a_ks9_wallet_opens_with_what_it_held() {
+        let fixture = ks9();
+        holds_what_it_held(open(&fixture), &fixture);
+    }
+
+    #[test]
+    fn a_ks9_backup_restores_what_it_held() {
+        use base64::Engine as _;
+        let fixture = ks9();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(fixture["backup_b64"].as_str().unwrap())
+            .unwrap();
+        let payload = crate::wallet::backup::open_backup(
+            &bytes,
+            fixture["backup_password"].as_str().unwrap(),
+        )
+        .unwrap();
+        let wallet = crate::wallet::backup::wallet_from_payload(payload, ":memory:").unwrap();
+        holds_what_it_held(wallet, &fixture);
+    }
+
+    fn holds_what_it_held(wallet: Wallet, fixture: &Value) {
+        let assets = serde_json::to_value(wallet.list_assets(vec![]).unwrap()).unwrap();
+        for schema in ["nia", "uda", "cfa"] {
+            let ids = |v: &Value| -> Vec<String> {
+                v[schema]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a["asset_id"].as_str().unwrap().to_string())
+                    .collect()
+            };
+            assert_eq!(ids(&assets), ids(&fixture["assets"]), "{schema} assets");
+        }
+        for (asset_id, balance) in fixture["balances"].as_object().unwrap() {
+            assert_eq!(
+                serde_json::to_value(wallet.get_asset_balance(asset_id.clone()).unwrap()).unwrap(),
+                *balance,
+                "balance of {asset_id}"
+            );
+            let metadata =
+                serde_json::to_value(wallet.get_asset_metadata(asset_id.clone()).unwrap()).unwrap();
+            for field in [
+                "asset_schema",
+                "name",
+                "ticker",
+                "precision",
+                "initial_supply",
+                "token",
+            ] {
+                assert_eq!(
+                    metadata[field], fixture["metadata"][asset_id][field],
+                    "{field} of {asset_id}"
+                );
+            }
+            let transfers = wallet
+                .list_transfers(AssetFilter::Id(asset_id.clone()), TransferScope::All)
+                .unwrap();
+            let before = fixture["transfers"][asset_id].as_array().unwrap();
+            assert_eq!(transfers.len(), before.len(), "transfers of {asset_id}");
+            for (t, b) in transfers.iter().zip(before) {
+                let t = serde_json::to_value(t).unwrap();
+                for field in [
+                    "status",
+                    "kind",
+                    "txid",
+                    "requested_assignment",
+                    "assignments",
+                ] {
+                    assert_eq!(t[field], b[field], "{field} of a transfer of {asset_id}");
+                }
+            }
+        }
+        assert_eq!(
+            wallet.media.borrow().len() as u64,
+            fixture["media_count"].as_u64().unwrap()
+        );
+
+        // the begun send keeps its input reserved, and can be aborted
+        let pending = wallet.list_pending_vanilla_txs().unwrap();
+        assert_eq!(pending.len(), 1);
+        let reserved: Vec<String> = wallet
+            .get_reserved_vanilla_outpoints()
+            .unwrap()
+            .iter()
+            .map(|o| o.to_string())
+            .collect();
+        assert_eq!(
+            reserved,
+            vec![fixture["reserved_input"].as_str().unwrap().to_string()]
+        );
+        crate::block_on(wallet.abort_pending_vanilla_tx(pending[0].txid.clone())).unwrap();
+        assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_upgraded_snapshot_is_left_alone() {
+        let mut json = ks9()["snapshot"].clone();
+        assert!(upgrade_legacy_snapshot(&mut json));
+        let once = json.clone();
+        assert!(!upgrade_legacy_snapshot(&mut json));
+        assert_eq!(json, once);
+    }
 }
 
 #[cfg(test)]

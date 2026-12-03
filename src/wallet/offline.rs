@@ -1739,13 +1739,21 @@ impl Wallet {
         if wallet_data.max_allocations_per_utxo == 0 {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
-        let key = idb_key_for(&PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint));
-        let snapshot = super::idb_store::load_snapshot(&key).await?;
+        let wallet_dir = PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint);
+        let key = idb_key_for(&wallet_dir);
+        // a wallet saved by 1.0.0-ks.9 or older is moved to its key
+        let (snapshot, legacy) = super::idb_store::load_wallet_snapshot(
+            &key,
+            &wallet_dir,
+            &[wallet_data.bitcoin_network],
+        )
+        .await?;
         let save = match &snapshot {
             Some(snapshot) => {
                 let stored = &snapshot.manifest;
                 stored.check_settings_unchanged(&wallet_data, &keys)?;
-                stored.max_allocations_per_utxo != wallet_data.max_allocations_per_utxo
+                legacy
+                    || stored.max_allocations_per_utxo != wallet_data.max_allocations_per_utxo
                     || stored.supported_schemas != wallet_data.supported_schemas
                     || stored.allow_reckless_schemas != wallet_data.allow_reckless_schemas
             }
@@ -1768,10 +1776,23 @@ impl Wallet {
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        let key = idb_key_for(&PathBuf::from(data_dir).join(master_fingerprint));
-        let snapshot = super::idb_store::load_snapshot(&key)
-            .await?
-            .ok_or(Error::InexistentWalletManifest { path: key })?;
+        let wallet_dir = PathBuf::from(data_dir).join(master_fingerprint);
+        let key = idb_key_for(&wallet_dir);
+        // a wallet saved by 1.0.0-ks.9 or older is moved to its key
+        let (snapshot, legacy) = super::idb_store::load_wallet_snapshot(
+            &key,
+            &wallet_dir,
+            &[
+                BitcoinNetwork::Mainnet,
+                BitcoinNetwork::Testnet,
+                BitcoinNetwork::Testnet4,
+                BitcoinNetwork::Signet,
+                BitcoinNetwork::Regtest,
+                BitcoinNetwork::SignetCustom,
+            ],
+        )
+        .await?;
+        let snapshot = snapshot.ok_or(Error::InexistentWalletManifest { path: key })?;
         if snapshot.manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
         }
@@ -1779,7 +1800,11 @@ impl Wallet {
             .manifest
             .clone()
             .into_parts(data_dir.to_string(), mnemonic.map(Zeroizing::new));
-        Self::build(wallet_data, keys)?.apply_snapshot(Some(snapshot))
+        let wallet = Self::build(wallet_data, keys)?.apply_snapshot(Some(snapshot))?;
+        if legacy {
+            wallet.flush().await?;
+        }
+        Ok(wallet)
     }
 
     fn apply_snapshot(
