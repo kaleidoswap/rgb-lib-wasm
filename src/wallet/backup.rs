@@ -423,7 +423,7 @@ impl super::Wallet {
 
     /// Restore, into this wallet, the state of an encrypted backup made by
     /// [`Wallet::backup`](super::Wallet::backup) of the same wallet (same keys and fixed
-    /// settings), as [`Wallet::restore_from_store`] does with the backup store. A backup of an
+    /// settings), as [`Self::restore_from_store`] does with the backup store. A backup of an
     /// older version is upgraded. A failed restore changes nothing, unless only the save fails:
     /// then the restored state stays in memory and the call returns [`Error::Database`].
     pub async fn restore_backup_into(
