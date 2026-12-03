@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     // The backup, which VSS shares, carries the tokens of UDA assets and their media.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     #[test]
     fn backup_payload_keeps_tokens_and_media() {
         use crate::AssetSchema;
@@ -1185,7 +1185,9 @@ mod tests {
         let payload_json = wallet.serialize_backup_payload().unwrap();
 
         let mut restored = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
-        restored.restore_payload(&payload_json).unwrap();
+        restored
+            .restore_payload(serde_json::from_slice(&payload_json).unwrap())
+            .unwrap();
         assert_eq!(
             restored.list_assets(vec![]).unwrap(),
             wallet.list_assets(vec![]).unwrap()
@@ -1196,8 +1198,8 @@ mod tests {
                 wallet.get_asset_metadata(asset_id).unwrap()
             );
         }
-        assert_eq!(restored.media, wallet.media);
-        assert_eq!(restored.media.len(), 4);
+        assert_eq!(*restored.media.borrow(), *wallet.media.borrow());
+        assert_eq!(restored.media.borrow().len(), 4);
     }
 
     // A wallet with one transfer, its artifacts and received data.

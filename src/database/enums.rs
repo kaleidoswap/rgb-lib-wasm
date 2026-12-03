@@ -139,6 +139,11 @@ impl AssetSchema {
             Self::Bfa => BridgedFungibleAsset::schema_definition(),
         }
     }
+
+    pub(crate) fn import_schema_definition(&self, runtime: &mut RgbRuntime) -> Result<(), Error> {
+        runtime.import_schema_definition(self.schema_definition())?;
+        Ok(())
+    }
 }
 
 impl From<AssetSchema> for SchemaId {

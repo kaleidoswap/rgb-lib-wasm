@@ -1594,10 +1594,6 @@ impl InMemoryDb {
             .cloned()
     }
 
-    pub(crate) fn iter_tokens(&self) -> Vec<DbToken> {
-        self.tokens.borrow().clone()
-    }
-
     pub(crate) fn iter_pending_witness_scripts(
         &self,
     ) -> Result<Vec<DbPendingWitnessScript>, InternalError> {

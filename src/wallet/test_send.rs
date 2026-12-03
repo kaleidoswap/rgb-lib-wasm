@@ -18,7 +18,9 @@ use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
-    AssetFilter, AssignmentsCollection, Balance, MediaInput, Online, Outpoint, ReceiveData, Recipient, RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData,
+    AssetFilter, AssignmentsCollection, Balance, MediaInput, Online, Outpoint, ReceiveData,
+    Recipient, RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer,
+    TransferScope, Unspent, Wallet, WalletData,
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,

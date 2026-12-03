@@ -172,8 +172,12 @@ use reqwest::{Client as RestClient, RequestBuilder, header::CONTENT_TYPE, multip
 use rgbinvoice::{
     AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, RgbTransport, XChainNet,
 };
+#[cfg(test)]
+use rgbstd::Assign;
 use rgbstd::{
-    Allocation, Amount, Assign, Assignments, ExposedSeal, GlobalStateType, Identity, KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, OwnedFraction, Precision, Schema, SecretSeal, TokenIndex, Transition, TransitionBundle, TransitionType, TypedAssigns,
+    Allocation, Amount, Assignments, ExposedSeal, GlobalStateType, Identity, KnownTransition,
+    Layer1, Operation, Opout as RgbOpout, OutputSeal, OwnedFraction, Precision, Schema, SecretSeal,
+    TokenIndex, Transition, TransitionBundle, TransitionType, TypedAssigns,
     containers::{
         Consignment, Contract, UniversalFile, ValidConsignment, ValidContract, ValidTransfer,
     },
@@ -192,7 +196,10 @@ use rgbstd::{
         dbc::Proof as _,
     },
     stl::{
-        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, EmbeddedMedia as RgbEmbeddedMedia, MediaRegName, MediaType, Name, ProofOfReserves as RgbProofOfReserves, RejectListLocation, RejectListUrl, RicardianContract, Ticker, TokenData, UnicodeTicker,
+        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details,
+        EmbeddedMedia as RgbEmbeddedMedia, MediaRegName, MediaType, Name,
+        ProofOfReserves as RgbProofOfReserves, RejectListLocation, RejectListUrl,
+        RicardianContract, Ticker, TokenData, UnicodeTicker,
     },
     txout::{BlindSeal, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
     validation::{
@@ -200,8 +207,6 @@ use rgbstd::{
         ValidationError, WitnessOrdProvider,
     },
 };
-#[cfg(test)]
-use rgbstd::{Assign, stl::MediaType};
 #[cfg(test)]
 use rgbstd::{RevealedData, RevealedValue, VoidState, assignments::AssignVec};
 use rgbstd::{
@@ -236,9 +241,11 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
 use crate::database::{
-    DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTransfer, DbTransferActMod,
-    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
-    DbTransportEndpointActMod, DbTxo,
+    DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBatchTransfer,
+    DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia,
+    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTransfer,
+    DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
+    DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
 };
 #[cfg(feature = "esplora")]
 use crate::database::{DbTxoActMod, DbWalletTransactionActMod};

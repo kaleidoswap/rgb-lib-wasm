@@ -481,7 +481,7 @@ async fn import_contract_success() {
 #[wasm_bindgen_test]
 async fn import_contract_all_schemas() {
     let schemas = AssetSchema::VALUES.to_vec();
-    let a = offline_issuer(schemas.clone()).await;
+    let mut a = offline_issuer(schemas.clone()).await;
     add_fake_txos_on(&a, "22");
     let (wd, keys) = wallet_data(schemas);
     let b = Wallet::new(wd, keys).await.unwrap();

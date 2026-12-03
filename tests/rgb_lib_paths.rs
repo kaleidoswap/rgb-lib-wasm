@@ -833,7 +833,7 @@ fn field_sets() {
     fields! { wallet::ExportedContract { contract, media } }
     fields! { wallet::Metadata {
         asset_schema, initial_supply, max_supply, known_circulating_supply, timestamp, name,
-        precision, ticker, details, bridge_location, reject_list, linked_from_contract,
+        precision, ticker, details, token, bridge_location, reject_list, linked_from_contract,
         linked_to_contract
     } }
     fields! { wallet::AssetNIA {
@@ -848,7 +848,7 @@ fn field_sets() {
         asset_id, ticker, name, details, precision, known_circulating_supply, timestamp, added_at,
         balance, media, bridge_location, reject_list
     } }
-    fields! { wallet::Assets { nia, ifa, bfa } }
+    fields! { wallet::Assets { nia, uda, cfa, ifa, bfa } }
     fields! { wallet::Balance { settled, future, spendable } }
     fields! { wallet::ReceiveData {
         invoice, recipient_id, expiration_timestamp, batch_transfer_idx, public_key, address

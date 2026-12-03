@@ -29,7 +29,7 @@ use super::*;
 use bdk_wallet::bitcoin::{
     Sequence, TxIn, Witness,
     absolute::LockTime,
-    consensus::deserialize,
+    consensus::{deserialize, encode::serialize_hex},
     hashes::Hash as _,
     hex::FromHex,
     key::XOnlyPublicKey,
@@ -146,8 +146,7 @@ pub fn check_presigned_media(
                 "media file {digest} is not the asset's"
             )));
         }
-        let bytes = general_purpose::STANDARD
-            .decode(b64.trim())
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             .map_err(|_| invalid_listing("a media file is not base64"))?;
         if hex::encode(sha256_digest(&bytes)) != digest {
             return Err(invalid_listing(format!(
@@ -977,11 +976,10 @@ impl Wallet {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "esplora", not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use crate::keys::generate_keys;
-    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
     use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
     use amplify::confinement::NonEmptyOrdMap;
     use bdk_wallet::bitcoin::key::{Keypair, TapTweak};
@@ -1006,6 +1004,8 @@ pub(crate) mod tests {
         pub(crate) template: String,
         pub(crate) consignment: Vec<u8>,
         pub(crate) asset_id: String,
+        // read by the browser tests only
+        #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
         pub(crate) amount: u64,
         pub(crate) seller_prev: TxOut,
         pub(crate) payout: ScriptBuf,

@@ -8,12 +8,15 @@ mod utils;
 
 use base64::{Engine as _, engine::general_purpose};
 use rgb_lib_wasm::bitcoin::{Address, Network};
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::presigned::{PresignedOffer, PresignedOfferStatus};
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, Online, SinglesigKeys, TransferKind, TransferScope, Wallet,
     WalletData,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, TransferStatus, WitnessVersion};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, FileContent, RgbTransfer, TransferStatus,
+};
 use std::collections::HashMap;
 use std::str::FromStr;
 use utils::*;
@@ -22,7 +25,7 @@ const AMOUNT: u64 = 300;
 const PRICE: u64 = 20_000;
 
 fn wallet_data(dir: &str) -> (WalletData, SinglesigKeys) {
-    let keys = rgb_lib_wasm::generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     (
         WalletData {
             // a fresh directory each run: a wallet made with `new` cannot save over a stored one
@@ -32,6 +35,8 @@ fn wallet_data(dir: &str) -> (WalletData, SinglesigKeys) {
             max_allocations_per_utxo: 5,
             supported_schemas: vec![AssetSchema::Nia],
             allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys, None),
     )
@@ -39,7 +44,7 @@ fn wallet_data(dir: &str) -> (WalletData, SinglesigKeys) {
 
 async fn new_wallet(dir: &str) -> (Wallet, Online) {
     let (wd, keys) = wallet_data(dir);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     let unsigned = wallet
@@ -129,7 +134,11 @@ async fn buyer_receive(buyer: &mut Wallet, online: &Online, offer: &PresignedOff
         .decode(&offer.consignment)
         .unwrap();
     buyer
-        .save_new_asset(online.clone(), &consignment, &offer.template_txid)
+        .save_new_asset(
+            online.clone(),
+            RgbTransfer::load(&consignment[..]).unwrap(),
+            offer.template_txid.clone(),
+        )
         .await
         .unwrap();
     witness_rcv(
@@ -429,7 +438,7 @@ async fn test_presigned_sale_cancel_and_tamper() {
         .await
         .unwrap();
     assert_eq!(buyer.list_pending_vanilla_txs().unwrap().len(), 1);
-    buyer.abort_pending_vanilla_tx(begun.txid).unwrap();
+    buyer.abort_pending_vanilla_tx(begun.txid).await.unwrap();
     assert!(buyer.list_pending_vanilla_txs().unwrap().is_empty());
 
     // reloads keep the offer and its reservation

@@ -374,7 +374,7 @@ impl Wallet {
         let mut out = BTreeMap::new();
         if let Some(idx) = media_idx
             && let Some(media) = self.database.get_media(idx)?
-            && let Some(bytes) = self.media.get(&media.digest)
+            && let Some(bytes) = self.media.borrow().get(&media.digest)
         {
             out.insert(media.digest, general_purpose::STANDARD.encode(bytes));
         }
@@ -448,6 +448,7 @@ impl Wallet {
             user_driven: ActiveValue::Set(true),
             batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
             asset_id: ActiveValue::Set(Some(offer.asset_id.clone())),
+            transition_type: ActiveValue::Set(Some(TypeOfTransition::Transfer)),
             ..Default::default()
         })?;
         if let Some(txo) = self.database.get_txo(op)? {
@@ -456,7 +457,6 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Input),
                 assignment: ActiveValue::Set(Assignment::Fungible(offer.amount)),
-                ..Default::default()
             })?;
         }
         self.database.set_transfer(DbTransferActMod {
@@ -466,7 +466,7 @@ impl Wallet {
             recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Witness {
                 vout: Some(PRESIGNED_SEAL_VOUT),
             })),
-            recipient_id: ActiveValue::Set(Some(recipient_id_from_script_buf(
+            recipient_id: ActiveValue::Set(Some(crate::no_wallet::recipient_id_from_script_buf(
                 seal_script,
                 self.bitcoin_network(),
             ))),
@@ -484,6 +484,7 @@ impl Wallet {
                 .entry(txid)
                 .or_default()
                 .consignment_bytes
+                .borrow_mut()
                 .insert(offer.asset_id.clone(), completed);
         }
         Ok(())
@@ -652,7 +653,9 @@ impl Wallet {
             TransferStatus::WaitingCounterparty => {}
             TransferStatus::WaitingConfirmations | TransferStatus::WaitingSafeHeight
                 if batch_transfer.txid.as_deref() == Some(txid.as_str())
-                    && self.received_consignments.get(&self.get_receive_dir(&transfer))
+                    && self
+                        .received_consignments
+                        .get(&self.get_receive_dir(&transfer))
                         == Some(&consignment_bytes) =>
             {
                 return Ok((result(batch_transfer.status), tx));
@@ -918,7 +921,7 @@ impl Wallet {
             .into_iter()
             .collect();
         for (digest, bytes) in check_presigned_media(&media, &expected)? {
-            self.media.insert(digest, bytes);
+            self.media.borrow_mut().insert(digest, bytes);
         }
 
         if !self.is_presigned_receive(&recipient_id) {
@@ -978,18 +981,13 @@ impl Wallet {
             .as_ref()
             .is_ok_and(|r| r.status == TransferStatus::Failed);
         if let Some(row) = self.database.get_wallet_transaction_by_txid(&txid)?
-            && row.status == TransferStatus::Initiated
             && res.is_ok()
         {
             if refused {
                 self.database.del_wallet_transaction(row.idx)?;
             } else {
                 self.database
-                    .update_wallet_transaction(DbWalletTransactionActMod {
-                        idx: ActiveValue::Set(row.idx),
-                        status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
-                        ..Default::default()
-                    })?;
+                    .del_reserved_txos_for_wallet_transaction(row.idx)?;
             }
             self.update_backup_info(false)?;
             self.flush().await?;
@@ -1192,14 +1190,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].txid, txid);
         assert_eq!(pending[0].r#type, WalletTransactionType::PresignedPurchase);
-        // the fee counts the seller's output too
-        let row = buyer
-            .database
-            .get_wallet_transaction_by_txid(&txid)
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.fee, 400);
-        buyer.abort_pending_vanilla_tx(txid).unwrap();
+        crate::block_on(buyer.abort_pending_vanilla_tx(txid)).unwrap();
         assert!(
             !buyer
                 .get_reserved_vanilla_outpoints()

@@ -163,6 +163,20 @@ pub struct Media {
 }
 
 impl Media {
+    pub(crate) fn from_attachment<P: AsRef<Path>>(attachment: &Attachment, media_dir: P) -> Self {
+        let digest = hex::encode(attachment.digest);
+        let file_path = media_dir
+            .as_ref()
+            .join(&digest)
+            .to_string_lossy()
+            .to_string();
+        Self {
+            digest,
+            mime: attachment.ty.to_string(),
+            file_path,
+        }
+    }
+
     pub(crate) fn from_db_media<P: AsRef<Path>>(db_media: &DbMedia, media_dir: P) -> Self {
         let digest = db_media.digest.clone();
         let file_path = media_dir
@@ -574,11 +588,6 @@ impl Token {
                 .collect(),
             reserves: token_data.reserves.clone().map(Into::into),
         }
-    }
-
-    /// The media of the token: its primary media and its attachments.
-    pub(crate) fn medias(&self) -> impl Iterator<Item = &Media> {
-        self.media.iter().chain(self.attachments.values())
     }
 }
 
@@ -2205,6 +2214,17 @@ impl Wallet {
         }
     }
 
+    pub(crate) fn check_details(&self, details: String) -> Result<Details, Error> {
+        if details.is_empty() {
+            return Err(Error::InvalidDetails {
+                details: s!("ident must contain at least one character"),
+            });
+        }
+        Details::from_str(&details).map_err(|e| Error::InvalidDetails {
+            details: e.to_string(),
+        })
+    }
+
     fn _check_contract_address(&self, contract_address: String) -> Result<EvmAddress, Error> {
         let hex_part = contract_address.strip_prefix("0x").ok_or_else(|| {
             Error::InvalidEvmContractAddress {
@@ -2666,7 +2686,9 @@ impl Wallet {
             digest: Bytes32::from(crate::encryption::sha256_digest(&media.bytes)),
         };
         let media_info = Media::from_attachment(&attachment, self.get_media_dir());
-        self.media.insert(media_info.digest.clone(), media.bytes);
+        self.media
+            .borrow_mut()
+            .insert(media_info.digest.clone(), media.bytes);
         Ok((attachment, media_info))
     }
 
@@ -2739,7 +2761,6 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                 r#type: ActiveValue::Set(ColoringType::Issue),
                 assignment: ActiveValue::Set(assignment),
-                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -4109,7 +4130,10 @@ impl Wallet {
 
     /// Return the bytes of the media with the given hex `digest`, if the wallet has them.
     pub fn get_media(&self, digest: &str) -> Option<Vec<u8>> {
-        self.media.get(&digest.to_ascii_lowercase()).cloned()
+        self.media
+            .borrow()
+            .get(&digest.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Return the contract (no bundles) of the RGB asset with the given ID, with the media it
@@ -5893,7 +5917,7 @@ impl Wallet {
         snapshot
             .manifest
             .check_settings_unchanged(&self.wallet_data, &self.keys)?;
-        let mut stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
+        let stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
             .map_err(|details| Error::Internal { details })?;
         let mut runtime = RgbRuntime::default();
         runtime.stock = stock;
@@ -6476,6 +6500,7 @@ pub(crate) mod test_wallet {
         add_fake_txos_on(wallet, "11");
     }
 
+    #[cfg(feature = "esplora")]
     pub(crate) fn add_fake_txos_on(wallet: &Wallet, txid_byte: &str) {
         for vout in 0..3 {
             wallet
@@ -6508,6 +6533,7 @@ pub(crate) mod test_wallet {
         digest
     }
 
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     pub(crate) fn media_input(data: &[u8], mime: &str) -> MediaInput {
         MediaInput {
             bytes: data.to_vec(),
@@ -6516,6 +6542,7 @@ pub(crate) mod test_wallet {
     }
 
     /// A wallet supporting `schemas`, with UTXOs to issue on.
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     pub(crate) fn issuing_wallet(keys: &crate::keys::Keys, schemas: Vec<AssetSchema>) -> Wallet {
         let wd = WalletData {
             data_dir: s!(":memory:"),
@@ -6524,13 +6551,16 @@ pub(crate) mod test_wallet {
             max_allocations_per_utxo: 5,
             supported_schemas: schemas,
             allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         };
-        let wallet = Wallet::new(wd, SinglesigKeys::from_keys(keys, None)).unwrap();
+        let wallet = Wallet::build(wd, SinglesigKeys::from_keys(keys, None)).unwrap();
         add_fake_txos(&wallet);
         wallet
     }
 
     /// Issue a UDA with a media and two attachments, and a CFA with a media.
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     pub(crate) fn issue_uda_and_cfa(wallet: &mut Wallet) -> (AssetUDA, AssetCFA) {
         let uda = wallet
             .issue_asset_uda(
@@ -6557,6 +6587,7 @@ pub(crate) mod test_wallet {
         (uda, cfa)
     }
 
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     pub(crate) fn digest_of(data: &[u8]) -> String {
         hex::encode(sha256_digest(data))
     }
@@ -8255,7 +8286,7 @@ pub(crate) mod export_contract_tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "esplora", not(target_arch = "wasm32")))]
 mod uda_cfa_tests {
     use super::test_wallet::{digest_of, issue_uda_and_cfa, issuing_wallet, media_input, state};
     use super::*;
@@ -8375,7 +8406,7 @@ mod uda_cfa_tests {
             .issue_asset_cfa(s!("Bare"), None, 0, vec![1], None)
             .unwrap();
         assert!(cfa.media.is_none());
-        assert!(wallet.media.is_empty());
+        assert!(wallet.media.borrow().is_empty());
     }
 
     #[test]
@@ -8438,7 +8469,7 @@ mod uda_cfa_tests {
         let keys = keys();
         let mut issuer = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
         let (uda, cfa) = issue_uda_and_cfa(&mut issuer);
-        let mut other = issuing_wallet(&keys, vec![AssetSchema::Uda, AssetSchema::Cfa]);
+        let other = issuing_wallet(&keys, vec![AssetSchema::Uda, AssetSchema::Cfa]);
 
         let exported = issuer.export_contract(uda.asset_id.clone()).unwrap();
         assert_eq!(exported.media.len(), 3);
@@ -8570,8 +8601,10 @@ mod uda_cfa_tests {
             max_allocations_per_utxo: 5,
             supported_schemas: vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa],
             allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         };
-        Wallet::new(wd, SinglesigKeys::from_keys(&keys, None)).unwrap();
+        Wallet::build(wd, SinglesigKeys::from_keys(&keys, None)).unwrap();
     }
 
     #[test]
