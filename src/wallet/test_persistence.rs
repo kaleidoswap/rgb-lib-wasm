@@ -11,6 +11,67 @@ mod persistence {
     use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus};
     use utils::*;
 
+    /// Test: a wallet saved by 1.0.0-ks.9 under its old key (its directory joined with the
+    /// network) opens with what it held, then is saved under its key and loads from it.
+    #[wasm_bindgen_test]
+    async fn test_ks9_wallet_moves_to_its_key() {
+        use rgb_lib_wasm::wallet::DatabaseType;
+        use rgb_lib_wasm::wallet::idb_store::{legacy_key_for, put_raw};
+        use std::path::PathBuf;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/ks9_wallet.json")).unwrap();
+        let mnemonic = fixture["mnemonic"].as_str().unwrap().to_string();
+        let keys = restore_keys(
+            BitcoinNetwork::Regtest,
+            mnemonic.clone(),
+            WitnessVersion::Taproot,
+        )
+        .unwrap();
+        let data_dir = format!("/tmp/ks9-{}", js_sys::Date::now());
+        let wallet_dir = PathBuf::from(&data_dir).join(&keys.master_fingerprint);
+        put_raw(
+            &legacy_key_for(&wallet_dir, BitcoinNetwork::Regtest),
+            &fixture["snapshot"].to_string(),
+        )
+        .await
+        .unwrap();
+        let asset_ids = |assets: serde_json::Value| -> Vec<String> {
+            let mut ids: Vec<String> = ["nia", "uda", "cfa"]
+                .iter()
+                .flat_map(|s| assets[*s].as_array().cloned().unwrap_or_default())
+                .map(|a| a["asset_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let held = asset_ids(fixture["assets"].clone());
+        assert_eq!(held.len(), 3);
+
+        let wd = WalletData {
+            data_dir: data_dir.clone(),
+            bitcoin_network: BitcoinNetwork::Regtest,
+            database_type: DatabaseType::Sqlite,
+            max_allocations_per_utxo: 5,
+            supported_schemas: AssetSchema::VALUES.to_vec(),
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
+        };
+        let wallet = Wallet::new(wd, SinglesigKeys::from_keys(&keys, None))
+            .await
+            .unwrap();
+        let assets = serde_json::to_value(wallet.list_assets(vec![]).unwrap()).unwrap();
+        assert_eq!(asset_ids(assets), held);
+        assert!(load_snapshot(&wallet.idb_key()).await.unwrap().is_some());
+
+        let loaded = Wallet::load(&data_dir, &keys.master_fingerprint, Some(mnemonic))
+            .await
+            .unwrap();
+        let assets = serde_json::to_value(loaded.list_assets(vec![]).unwrap()).unwrap();
+        assert_eq!(asset_ids(assets), held);
+    }
+
     /// Test: a save at or below the stored sequence fails and keeps the snapshot.
     #[wasm_bindgen_test]
     async fn test_stale_save_errors_and_keeps_snapshot() {
