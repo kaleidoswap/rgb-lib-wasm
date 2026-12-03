@@ -7,9 +7,16 @@ use std::collections::HashMap;
 use std::panic;
 use wasm_bindgen::prelude::*;
 
+use std::str::FromStr;
+
+use rgb_lib_wasm::bitcoin::{OutPoint, psbt::Psbt};
 use rgb_lib_wasm::wallet::Wallet;
+use rgb_lib_wasm::wallet::rust_only::{
+    AssetColoringInfo, ColoringInfo, ExpectedTransfer, PsbtOpExpiry,
+};
 use rgb_lib_wasm::wallet::{
-    Online, OnlineOptions, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, Utxo, WalletData,
+    Online, OnlineOptions, Outpoint, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, Utxo,
+    WalletData,
 };
 
 /// Serialize to JsValue: 64-bit numbers as BigInt, maps as objects, a missing value as null.
@@ -1094,6 +1101,15 @@ impl WasmWallet {
         self.inner.borrow_mut().get_address().map_err(js_err)
     }
 
+    /// Return a new address of the colored keychain, e.g. to pay an HTLC claim to.
+    #[wasm_bindgen(js_name = "getColoredAddress")]
+    pub fn get_colored_address(&self) -> Result<String, JsValue> {
+        self.inner
+            .borrow_mut()
+            .get_colored_address()
+            .map_err(js_err)
+    }
+
     /// Delete failed transfers. Returns true if any were deleted.
     #[wasm_bindgen(js_name = "deleteTransfers")]
     pub fn delete_transfers(
@@ -2078,6 +2094,302 @@ impl WasmWallet {
     }
 }
 
+/// JS shape of a contract's [`AssetColoringInfo`]: `outputMap` maps a vout to an amount.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsAssetColoringInfo {
+    output_map: HashMap<String, u64>,
+    static_blinding: Option<u64>,
+}
+
+/// JS shape of [`ColoringInfo`]: `assetInfoMap` maps an asset ID to its coloring.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsColoringInfo {
+    asset_info_map: HashMap<String, JsAssetColoringInfo>,
+    static_blinding: Option<u64>,
+    nonce: Option<u64>,
+}
+
+impl TryFrom<JsColoringInfo> for ColoringInfo {
+    type Error = JsValue;
+
+    fn try_from(info: JsColoringInfo) -> Result<Self, JsValue> {
+        let mut asset_info_map = HashMap::new();
+        for (asset_id, asset_info) in info.asset_info_map {
+            let contract_id = rgb_lib_wasm::ContractId::from_str(&asset_id)
+                .map_err(|_| arg_err(format!("Invalid asset ID: {asset_id}")))?;
+            let mut output_map = HashMap::new();
+            for (vout, amount) in asset_info.output_map {
+                let vout: u32 = vout
+                    .parse()
+                    .map_err(|_| arg_err(format!("Invalid vout: {vout}")))?;
+                output_map.insert(vout, amount);
+            }
+            asset_info_map.insert(
+                contract_id,
+                AssetColoringInfo {
+                    output_map,
+                    static_blinding: asset_info.static_blinding,
+                },
+            );
+        }
+        Ok(ColoringInfo {
+            asset_info_map,
+            static_blinding: info.static_blinding,
+            nonce: info.nonce,
+        })
+    }
+}
+
+/// An accepted HTLC lock: the consignment (strict-encoded, hex) and what it assigns to the lock.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsAcceptedTransfer {
+    consignment: String,
+    assignments: Vec<rgb_lib_wasm::Assignment>,
+}
+
+fn consignment_to_hex(consignment: &rgb_lib_wasm::RgbTransfer) -> Result<String, JsValue> {
+    use rgb_lib_wasm::FileContent;
+    use rgb_lib_wasm::bitcoin::hex::DisplayHex;
+    let mut bytes = vec![];
+    consignment
+        .save(&mut bytes)
+        .map_err(|e| JsValue::from_str(&format!("Cannot encode the consignment: {e}")))?;
+    Ok(bytes.to_lower_hex_string())
+}
+
+fn outpoint_from_js(value: JsValue, what: &str) -> Result<Outpoint, JsValue> {
+    from_js(value, what)
+}
+
+/// HTLC claims and refunds: the lock's consignment is exchanged out of band, and a spend of the
+/// lock is colored and journaled as a PSBT operation.
+#[wasm_bindgen(js_class = "Wallet")]
+impl WasmWallet {
+    /// Accept an HTLC lock consignment (base64) received out of band, whose witness output
+    /// `txid:vout` must pay `witnessRecipientId` with at least `minConfirmations`, if it matches
+    /// `expected` (`{ assetId, assetSchema: "Nia", assignment: { Fungible: n } }`). Registers the
+    /// asset if the wallet does not know it. `blinding` is a decimal string, a BigInt or a safe
+    /// Number. Returns `{ consignment: <hex>, assignments }`. Rejects with
+    /// "Insufficient confirmations: ..." while the witness is too shallow.
+    #[wasm_bindgen(js_name = "acceptHtlcConsignment")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_htlc_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        consignment: String,
+        txid: String,
+        vout: u32,
+        #[wasm_bindgen(js_name = "witnessRecipientId")] witness_recipient_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] blinding: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        expected: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let blinding = js_to_amount(blinding, "blinding")?;
+        let expected: ExpectedTransfer = from_js(expected, "expected transfer")?;
+        let mut wallet = self.inner.borrow_mut();
+        let (consignment, assignments) = wallet
+            .accept_htlc_consignment(
+                online,
+                &consignment,
+                txid,
+                vout,
+                witness_recipient_id,
+                blinding,
+                min_confirmations,
+                expected,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&JsAcceptedTransfer {
+            consignment: consignment_to_hex(&consignment)?,
+            assignments,
+        })
+    }
+
+    /// An out-of-band send (a donation `send` whose recipients name no transport endpoint) of
+    /// `assetId` committed by `txid`: `{ consignment, txid, recipients: [{ recipientId, vout }] }`,
+    /// consignment base64, to hand to the counterparty.
+    #[wasm_bindgen(js_name = "getOutOfBandTransfer")]
+    pub fn get_out_of_band_transfer(
+        &self,
+        txid: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let transfer = self
+            .inner
+            .borrow()
+            .get_out_of_band_transfer(&txid, &asset_id)
+            .map_err(js_err)?;
+        to_js(&transfer)
+    }
+
+    /// The base64 consignment of an out-of-band send, see `getOutOfBandTransfer`.
+    #[wasm_bindgen(js_name = "getOutOfBandConsignment")]
+    pub fn get_out_of_band_consignment(
+        &self,
+        txid: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .borrow()
+            .get_out_of_band_consignment(&txid, &asset_id)
+            .map_err(js_err)
+    }
+
+    /// Color an externally built PSBT (base64) spending `inputOutpoints` (`[{ txid, vout }]`,
+    /// possibly not this wallet's, e.g. an HTLC) and store the operation. `outputMap` keys in
+    /// `coloringInfo` are final vouts: the PSBT must already carry its OP_RETURN (first next to
+    /// a P2TR output). `expiry` is `"default"` (also when omitted), `"never"` or `{ at: <unix> }`.
+    /// Returns `{ operationId, coloredPsbt, allocations }`.
+    #[wasm_bindgen(js_name = "psbtOpPrepare")]
+    pub async fn psbt_op_prepare(
+        &self,
+        psbt: String,
+        #[wasm_bindgen(js_name = "coloringInfo")] coloring_info: JsValue,
+        #[wasm_bindgen(js_name = "inputOutpoints")] input_outpoints: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        expiry: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let mut psbt = Psbt::from_str(&psbt).map_err(|e| arg_err(format!("Invalid PSBT: {e}")))?;
+        let coloring_info: JsColoringInfo = from_js(coloring_info, "coloring info")?;
+        let input_outpoints: Vec<Outpoint> = from_js(input_outpoints, "outpoints")?;
+        let input_outpoints = input_outpoints
+            .into_iter()
+            .map(|o| {
+                OutPoint::from_str(&o.to_string())
+                    .map_err(|e| arg_err(format!("Invalid outpoint: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let expiry: PsbtOpExpiry = if expiry.is_undefined() || expiry.is_null() {
+            PsbtOpExpiry::Default
+        } else {
+            from_js(expiry, "expiry")?
+        };
+        let wallet = self.inner.borrow();
+        let result = wallet
+            .psbt_op_prepare_with_expiry(
+                &mut psbt,
+                coloring_info.try_into()?,
+                input_outpoints,
+                min_confirmations,
+                expiry,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&result)
+    }
+
+    /// Record that the operation's transaction is about to be broadcast. Await it before
+    /// broadcasting.
+    #[wasm_bindgen(js_name = "psbtOpMarkBroadcast")]
+    pub async fn psbt_op_mark_broadcast(
+        &self,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let wallet = self.inner.borrow();
+        wallet
+            .psbt_op_mark_broadcast(&operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Consume a prepared operation into the RGB stash once the indexer sees its transaction.
+    #[wasm_bindgen(js_name = "psbtOpApply")]
+    pub async fn psbt_op_apply(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .psbt_op_apply(online, &operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Abort a prepared operation whose transaction never reached the network.
+    #[wasm_bindgen(js_name = "psbtOpAbort")]
+    pub async fn psbt_op_abort(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .psbt_op_abort(online, &operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Find a stored operation by its transaction ID. Returns
+    /// `{ operationId, coloredPsbt, status, broadcast, txid, allocations }`.
+    #[wasm_bindgen(js_name = "psbtOpByTxid")]
+    pub fn psbt_op_by_txid(&self, txid: String) -> Result<JsValue, JsValue> {
+        let op = self.inner.borrow().psbt_op_by_txid(&txid).map_err(js_err)?;
+        to_js(&op)
+    }
+
+    /// List the stored operations spending `outpoint` (`{ txid, vout }`), oldest first.
+    #[wasm_bindgen(js_name = "psbtOpsSpending")]
+    pub fn psbt_ops_spending(&self, outpoint: JsValue) -> Result<JsValue, JsValue> {
+        let outpoint = outpoint_from_js(outpoint, "outpoint")?;
+        let ops = self
+            .inner
+            .borrow()
+            .psbt_ops_spending(outpoint)
+            .map_err(js_err)?;
+        to_js(&ops)
+    }
+
+    /// Hand an applied operation's consignment for `assetId` to the pending receive it pays.
+    #[wasm_bindgen(js_name = "psbtOpProvideReceiveConsignment")]
+    pub async fn psbt_op_provide_receive_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let result = wallet
+            .psbt_op_provide_receive_consignment(online, &operation_id, &asset_id)
+            .await
+            .map_err(js_err)?;
+        to_js(&result)
+    }
+
+    /// Reconcile an operation with its batch transfer and return its status
+    /// (`"prepared"`, `"applied"`, `"failed"` or `"settled"`).
+    #[wasm_bindgen(js_name = "psbtOpReconcile")]
+    pub fn psbt_op_reconcile(
+        &self,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let status = self
+            .inner
+            .borrow()
+            .psbt_op_reconcile(&operation_id)
+            .map_err(js_err)?;
+        to_js(&status)
+    }
+}
+
+/// The output script (hex) a witness `recipientId` pays to, or `null` for a blinded one.
+#[wasm_bindgen(js_name = "scriptBufFromRecipientId")]
+pub fn script_buf_from_recipient_id(
+    #[wasm_bindgen(js_name = "recipientId")] recipient_id: &str,
+) -> Result<Option<String>, JsValue> {
+    rgb_lib_wasm::no_wallet::script_buf_from_recipient_id(recipient_id.to_string())
+        .map(|script| script.map(|s| s.to_hex_string()))
+        .map_err(js_err)
+}
+
 /// An RGB invoice parsed from a string. Exposes structured invoice data to JavaScript.
 #[wasm_bindgen(js_name = "Invoice")]
 pub struct WasmInvoice {
@@ -2182,6 +2494,20 @@ impl WasmAddress {
         rgb_lib_wasm::wallet::Address::new(address_string.to_string(), network).map_err(js_err)?;
         Ok(WasmAddress {})
     }
+}
+
+/// The witness recipient ID of an output script (hex) on `bitcoinNetwork`.
+#[wasm_bindgen(js_name = "recipientIdFromScriptBuf")]
+pub fn recipient_id_from_script_buf(
+    #[wasm_bindgen(js_name = "scriptHex")] script_hex: &str,
+    #[wasm_bindgen(js_name = "bitcoinNetwork")] bitcoin_network: &str,
+) -> Result<String, JsValue> {
+    let network = js_to_network(bitcoin_network)?;
+    let script = rgb_lib_wasm::bitcoin::ScriptBuf::from_hex(script_hex)
+        .map_err(|e| arg_err(format!("Invalid script: {e}")))?;
+    Ok(rgb_lib_wasm::no_wallet::recipient_id_from_script_buf(
+        script, network,
+    ))
 }
 
 /// Check whether the provided URL points to a valid RGB proxy server.
