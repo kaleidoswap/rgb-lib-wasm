@@ -2481,6 +2481,24 @@ impl WasmWallet {
         to_js(&changed)
     }
 
+    /// Import the asset of a consignment (a pre-signed listing's) whose TX `txid` is not
+    /// broadcast yet, so a receive of it can be made before buying.
+    #[wasm_bindgen(js_name = "saveNewAsset")]
+    pub async fn save_new_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        consignment: Vec<u8>,
+        txid: String,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<(), JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let consignment =
+            <rgb_lib_wasm::RgbTransfer as rgb_lib_wasm::FileContent>::load(&consignment[..])
+                .map_err(|_| js_err(rgb_lib_wasm::Error::InvalidConsignment))?;
+        let wallet = self.inner.borrow();
+        abortable(signal, wallet.save_new_asset(online, consignment, txid)).await
+    }
+
     /// Mark the reserved output `outpoint` spent once a confirmed TX spent it (settling its offer
     /// and dropping its reservation). Returns `false` while it is unspent or spent only by an
     /// unconfirmed TX.
