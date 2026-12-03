@@ -770,8 +770,9 @@ async fn load_restores_flushed_wallet() {
     let has = |name: &str| js_sys::Reflect::has(&wallet, &name.into()).unwrap();
     // the fork keeps saveNewAsset: a pre-signed purchase imports the listed asset with it
     assert!(prop(&wallet, "saveNewAsset").is_function());
+    // the fork keeps listUnspentsVanilla: window.rgb PSBT signing finds the wallet's inputs with it
+    assert!(prop(&wallet, "listUnspentsVanilla").is_function());
     for removed in [
-        "listUnspentsVanilla",
         "listAssetMedia",
         "vssBackup",
         "vssRestoreBackup",
