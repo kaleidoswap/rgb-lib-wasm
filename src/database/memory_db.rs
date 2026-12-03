@@ -298,6 +298,8 @@ pub struct DbInvoiceActMod {
 /// directory, as one row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbPsbtOp {
+    // the row number, as in the other tables; operations are looked up by operation_id
+    #[allow(dead_code)]
     pub idx: i32,
     pub operation_id: String,
     pub status: PsbtOperationStatus,
@@ -318,7 +320,6 @@ pub struct DbPsbtOp {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbPsbtOpActMod {
-    pub idx: ActiveValue<i32>,
     pub operation_id: ActiveValue<String>,
     pub status: ActiveValue<PsbtOperationStatus>,
     pub broadcast: ActiveValue<PsbtBroadcastState>,
@@ -688,6 +689,18 @@ pub struct InMemoryDb {
     psbt_ops: RefCell<Vec<DbPsbtOp>>,
     #[serde(default = "first_idx")]
     next_psbt_op_idx: RefCell<i32>,
+    // absent from snapshots taken before out-of-band sends were supported
+    #[serde(default)]
+    out_of_band_consignments: RefCell<Vec<DbOutOfBandConsignment>>,
+}
+
+/// The consignment of an out-of-band send, kept for the counterparty: no proxy carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DbOutOfBandConsignment {
+    pub(crate) txid: String,
+    pub(crate) asset_id: String,
+    /// Base64 of the consignment bytes.
+    pub(crate) consignment: String,
 }
 
 impl InMemoryDb {
@@ -727,6 +740,7 @@ impl InMemoryDb {
             tokens,
             psbt_ops,
             next_psbt_op_idx,
+            out_of_band_consignments,
         } = saved;
         self.txos.replace(txos.into_inner());
         self.next_txo_idx.replace(next_txo_idx.into_inner());
@@ -775,8 +789,9 @@ impl InMemoryDb {
             .replace(presigned_receives.into_inner());
         self.tokens.replace(tokens.into_inner());
         self.psbt_ops.replace(psbt_ops.into_inner());
-        self.next_psbt_op_idx
-            .replace(next_psbt_op_idx.into_inner());
+        self.next_psbt_op_idx.replace(next_psbt_op_idx.into_inner());
+        self.out_of_band_consignments
+            .replace(out_of_band_consignments.into_inner());
     }
 
     pub fn new() -> Self {
@@ -814,6 +829,7 @@ impl InMemoryDb {
             tokens: RefCell::new(Vec::new()),
             psbt_ops: RefCell::new(Vec::new()),
             next_psbt_op_idx: RefCell::new(1),
+            out_of_band_consignments: RefCell::new(Vec::new()),
         }
     }
 
@@ -847,6 +863,31 @@ impl InMemoryDb {
 
     pub(crate) fn set_presigned_receives(&self, recipient_ids: Vec<String>) {
         self.presigned_receives.replace(recipient_ids);
+    }
+
+    /// Keep the consignment of an out-of-band send, replacing an earlier one.
+    pub(crate) fn set_out_of_band_consignment(
+        &self,
+        txid: &str,
+        asset_id: &str,
+        consignment: String,
+    ) {
+        let mut rows = self.out_of_band_consignments.borrow_mut();
+        rows.retain(|r| !(r.txid == txid && r.asset_id == asset_id));
+        rows.push(DbOutOfBandConsignment {
+            txid: txid.to_owned(),
+            asset_id: asset_id.to_owned(),
+            consignment,
+        });
+    }
+
+    /// The base64 consignment of an out-of-band send.
+    pub(crate) fn get_out_of_band_consignment(&self, txid: &str, asset_id: &str) -> Option<String> {
+        self.out_of_band_consignments
+            .borrow()
+            .iter()
+            .find(|r| r.txid == txid && r.asset_id == asset_id)
+            .map(|r| r.consignment.clone())
     }
 
     pub(crate) fn set_asset(&self, a: DbAssetActMod) -> Result<i32, InternalError> {
@@ -1726,7 +1767,7 @@ impl InMemoryDb {
         Ok(self.transfers.borrow().clone())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn remove_txo(&self, txid: &str, vout: u32) {
         self.txos
             .borrow_mut()
