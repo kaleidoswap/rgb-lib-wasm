@@ -8,7 +8,7 @@ pub(crate) use crate::database::memory_db::DbWalletTransaction;
 pub(crate) use crate::database::memory_db::{
     ActiveValue, DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
     DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice,
-    DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken,
+    DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbPsbtOp, DbPsbtOpActMod, DbReservedTxo, DbToken,
     DbTransfer, DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
     DbTransportEndpoint, DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransactionActMod,
 };

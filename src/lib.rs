@@ -243,7 +243,7 @@ use zeroize::Zeroizing;
 use crate::database::{
     DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBatchTransfer,
     DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia,
-    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTransfer,
+    DbMediaActMod, DbPendingWitnessScriptActMod, DbPsbtOp, DbPsbtOpActMod, DbReservedTxo, DbToken, DbTransfer,
     DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
     DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
 };
@@ -257,7 +257,7 @@ use crate::no_wallet::validation::{
 };
 use crate::no_wallet::{
     Outpoint, RgbBridgeLocationInfo, RgbRejectListInfo, beneficiary_from_script_buf, bundle_info,
-    fascia_inspection, parse_fascia, script_buf_from_recipient_id,
+    fascia_inspection, parse_fascia, script_buf_from_recipient_id, try_recipient_id_from_script_buf,
 };
 #[cfg(feature = "esplora")]
 use crate::utils::INDEXER_PARALLEL_REQUESTS;
