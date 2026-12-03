@@ -49,6 +49,8 @@ impl TryFrom<&ScryptParams> for Params {
 /// Public (unencrypted) metadata stored alongside the encrypted payload.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct BackupPubData {
+    /// Absent from the backups of 1.0.0-ks.9 and older, made with the default params
+    #[serde(default)]
     pub(crate) scrypt_params: ScryptParams,
     pub(crate) salt: String,
     pub(crate) nonce: String, // hex-encoded 24-byte nonce
@@ -245,8 +247,13 @@ impl super::Wallet {
     }
 }
 
+/// Parse a backup payload, upgrading one made by 1.0.0-ks.9 or older (see
+/// [`super::idb_store::upgrade_legacy_snapshot`]).
 fn parse_payload(json: &[u8]) -> Result<WalletBackupPayload, Error> {
-    serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)
+    let mut value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)?;
+    super::idb_store::upgrade_legacy_snapshot(&mut value);
+    serde_json::from_value(value).map_err(|_| Error::InvalidBackup)
 }
 
 /// Decode, decrypt and parse a backup.
