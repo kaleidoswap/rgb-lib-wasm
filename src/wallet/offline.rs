@@ -51,6 +51,13 @@ pub(crate) fn max_utxo_asset_allocations() -> usize {
 #[cfg(feature = "esplora")]
 pub(crate) const MIN_SENDER_RETENTION_GRACE_SECS: u32 = 86400;
 
+/// How long a fast sync keeps querying the SPKs paid by a TX the BDK wallet dropped, as it was
+/// replaced or evicted before confirming, to see the TX again if the indexer reports it again:
+/// the default time a Bitcoin Core node keeps a TX in its mempool. A TX reported again later is
+/// seen by a full sync.
+#[cfg(feature = "esplora")]
+pub(crate) const DROPPED_TX_WATCH_SECS: u64 = 14 * 24 * 60 * 60;
+
 /// Seconds a recipient waits after the broadcast deadline (operation expiration plus sender proxy
 /// retention grace) before failing a transfer whose TX is unconfirmed.
 #[cfg(feature = "esplora")]

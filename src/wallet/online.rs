@@ -3239,6 +3239,204 @@ impl Wallet {
         spks
     }
 
+    /// The SPKs of `keychain` paid by an unconfirmed TX that spends no output of this wallet,
+    /// each with the TX paying it.
+    ///
+    /// A sync expecting these TXs evicts the ones the indexer no longer reports for their SPK,
+    /// such as a receive its payer replaced before it confirmed, which would otherwise stay
+    /// canonical, with its outputs unspent, forever. A fast sync also queries their SPKs, so an
+    /// incoming TX keeps being checked until it confirms, after the receive it pays has settled.
+    /// The TXs spending an output of this wallet are left out: the wallet applies the ones it
+    /// broadcasts before the indexer can report them, so a sync right after a broadcast would
+    /// evict them.
+    fn incoming_unconfirmed_spk_txids(&self, keychain: KeychainKind) -> Vec<(ScriptBuf, Txid)> {
+        let spk_index = self.bdk_wallet.spk_index();
+        self.bdk_wallet
+            .transactions()
+            .filter(|tx| matches!(tx.chain_position, ChainPosition::Unconfirmed { .. }))
+            .filter(|tx| {
+                tx.tx_node
+                    .tx
+                    .input
+                    .iter()
+                    .all(|i| spk_index.txout(i.previous_output).is_none())
+            })
+            .flat_map(|tx| {
+                let txid = tx.tx_node.txid;
+                tx.tx_node
+                    .tx
+                    .output
+                    .iter()
+                    .filter(|o| {
+                        matches!(
+                            spk_index.index_of_spk(o.script_pubkey.clone()),
+                            Some((kc, _)) if *kc == keychain
+                        )
+                    })
+                    .map(|o| (o.script_pubkey.clone(), txid))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The SPKs of `keychain` paid by the TXs the BDK wallet knows but no longer holds as
+    /// canonical, and that can still become canonical again.
+    ///
+    /// A fast sync queries them to see such a TX again if the indexer reports it again (e.g. it
+    /// was evicted from the mempool, then broadcast again), as nothing else watches the SPKs of
+    /// the outputs dropped with it. Not to query them forever, they are watched for
+    /// [`DROPPED_TX_WATCH_SECS`] only, and the TXs conflicting with a confirmed one the BDK wallet
+    /// knows, and their descendants, are left out, as they can't be reported again.
+    fn non_canonical_txs_spks(&self, keychain: KeychainKind) -> HashSet<ScriptBuf> {
+        let bdk_wallet = &self.bdk_wallet;
+        let spk_index = bdk_wallet.spk_index();
+        let mut canonical_txids: HashSet<Txid> = HashSet::new();
+        let mut confirmed_spends: HashSet<BdkOutPoint> = HashSet::new();
+        for tx in bdk_wallet.transactions() {
+            canonical_txids.insert(tx.tx_node.txid);
+            if matches!(tx.chain_position, ChainPosition::Confirmed { .. }) {
+                confirmed_spends.extend(tx.tx_node.tx.input.iter().map(|i| i.previous_output));
+            }
+        }
+        let tx_graph = bdk_wallet.tx_graph();
+        let now = now().unix_timestamp() as u64;
+        let mut non_canonical_txs: Vec<_> = tx_graph
+            .full_txs()
+            .filter(|tx| !canonical_txids.contains(&tx.txid))
+            .filter(|tx| {
+                // the last time the TX was in the mempool, or dropped from it
+                let last_known = Ord::max(tx.last_seen, tx_graph.get_last_evicted(tx.txid));
+                last_known.is_some_and(|t| now.saturating_sub(t) <= DROPPED_TX_WATCH_SECS)
+            })
+            .collect();
+        // drop the TXs spending an output a confirmed TX spends, then the ones spending theirs
+        let mut dead_txids: HashSet<Txid> = HashSet::new();
+        loop {
+            let alive = non_canonical_txs.len();
+            non_canonical_txs.retain(|tx| {
+                let dead = tx.tx.input.iter().any(|i| {
+                    confirmed_spends.contains(&i.previous_output)
+                        || dead_txids.contains(&i.previous_output.txid)
+                });
+                if dead {
+                    dead_txids.insert(tx.txid);
+                }
+                !dead
+            });
+            if non_canonical_txs.len() == alive {
+                break;
+            }
+        }
+        non_canonical_txs
+            .into_iter()
+            .flat_map(|tx| tx.tx.output.clone())
+            .map(|o| o.script_pubkey)
+            .filter(|spk| {
+                matches!(
+                    spk_index.index_of_spk(spk.clone()),
+                    Some((kc, _)) if *kc == keychain
+                )
+            })
+            .collect()
+    }
+
+    /// Whether the BDK wallet knows the TX but no longer holds it as canonical, as it was replaced
+    /// or evicted before confirming.
+    fn bdk_dropped_tx(&self, txid: &str) -> bool {
+        let txid = Txid::from_str(txid).expect("DB holds valid txids");
+        self.bdk_wallet.tx_graph().get_tx(txid).is_some() && self.bdk_wallet.get_tx(txid).is_none()
+    }
+
+    /// Delete from the DB the unspent TXOs of a TX BDK knows but no longer holds as canonical, as
+    /// it was replaced or evicted before confirming: their outputs do not exist, and keeping them
+    /// would fail the consistency check of every later go online.
+    ///
+    /// The script of a dropped TXO flagged as pending witness is watched again (in the DB and in
+    /// `pending_witness_scripts`), as its receive is still pending: the TXO of a replacement
+    /// paying it, or of the same TX if the indexer reports it again, gets flagged in turn.
+    ///
+    /// A TXO a receive refers to (with receive colorings only) is not dropped but marked as not
+    /// existing, the state it was in when its consignment was accepted, before its TX was seen:
+    /// the transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
+    /// TXOs with any other coloring, which the wallet created, are kept, and still fail the
+    /// consistency check. The ones not broadcast yet are kept too, as they are not marked as
+    /// existing.
+    fn drop_db_txos_of_replaced_txs(
+        &self,
+        pending_witness_scripts: &mut HashMap<String, WatchedWitnessScript>,
+    ) -> Result<(), Error> {
+        let bdk_wallet = &self.bdk_wallet;
+        let canonical_txids: HashSet<Txid> = bdk_wallet
+            .transactions()
+            .map(|tx| tx.tx_node.txid)
+            .collect();
+        let replaced_txos: Vec<DbTxo> = self
+            .database
+            .iter_txos()?
+            .into_iter()
+            .filter(|t| t.exists && !t.spent)
+            .filter(|t| {
+                let txid = Txid::from_str(&t.txid).expect("DB holds valid txids");
+                !canonical_txids.contains(&txid) && bdk_wallet.tx_graph().get_tx(txid).is_some()
+            })
+            .collect();
+        if replaced_txos.is_empty() {
+            return Ok(());
+        }
+        // by TXO, whether all its colorings are receive ones
+        let replaced_idxs: HashSet<i32> = replaced_txos.iter().map(|t| t.idx).collect();
+        let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
+        for coloring in self
+            .database
+            .iter_colorings()?
+            .into_iter()
+            .filter(|c| replaced_idxs.contains(&c.txo_idx))
+        {
+            *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
+                coloring.r#type == ColoringType::Receive;
+        }
+        for txo in replaced_txos {
+            match colored_txo_idxs.get(&txo.idx) {
+                Some(true) => {
+                    debug!(
+                        self.logger,
+                        "Marking TXO {} as not existing, the TX of its receive was replaced \
+                         before confirming",
+                        txo.outpoint()
+                    );
+                    let mut txo: DbTxoActMod = txo.into();
+                    txo.exists = ActiveValue::Set(false);
+                    self.database.update_txo(txo)?;
+                    continue;
+                }
+                Some(false) => continue,
+                None => {}
+            }
+            debug!(
+                self.logger,
+                "Dropping TXO {}, its TX was replaced before confirming",
+                txo.outpoint()
+            );
+            if txo.pending_witness
+                && let Some(txout) = bdk_wallet.tx_graph().get_txout(txo.outpoint().into())
+            {
+                let script = txout.script_pubkey.to_hex_string();
+                self.database
+                    .set_pending_witness_script(DbPendingWitnessScriptActMod {
+                        script: ActiveValue::Set(script.clone()),
+                    })?;
+                pending_witness_scripts
+                    .entry(script)
+                    .or_insert(WatchedWitnessScript {
+                        pending: true,
+                        shared: false,
+                    });
+            }
+            self.database.del_txo(txo.idx)?;
+        }
+        Ok(())
+    }
+
     /// FastSync one keychain: the colored one if `colored`, else the vanilla one.
     pub(crate) async fn fast_sync(&mut self, colored: bool) -> Result<(), Error> {
         let keychain = if colored {
@@ -3291,11 +3489,12 @@ impl Wallet {
                     .collect();
                 let request = SyncRequest::builder_at(start_time)
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(self.incoming_unconfirmed_spk_txids(kc));
                 self.indexer().sync(request).await?.into()
             }
             SyncStrategy::FastSync => {
-                let spks: HashSet<ScriptBuf> = match options.keychain {
+                let mut spks: HashSet<ScriptBuf> = match options.keychain {
                     SyncKeychain::Colored => pending_witness_scripts
                         .keys()
                         .map(|s| ScriptBuf::from_hex(s).expect("valid script"))
@@ -3303,9 +3502,15 @@ impl Wallet {
                         .collect(),
                     SyncKeychain::Vanilla { lookback } => self.fast_sync_vanilla_spks(lookback),
                 };
+                // checked, as the payer can replace them before they confirm
+                let expected_spk_txids = self.incoming_unconfirmed_spk_txids(kc);
+                spks.extend(expected_spk_txids.iter().map(|(spk, _)| spk.clone()));
+                // watched, to see their TX again if the indexer reports it again
+                spks.extend(self.non_canonical_txs_spks(kc));
                 let request = SyncRequest::builder_at(start_time)
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(expected_spk_txids);
                 self.indexer().sync(request).await?.into()
             }
         };
@@ -3317,6 +3522,10 @@ impl Wallet {
         self.bdk_wallet.persist(&mut self.bdk_database)?;
 
         if matches!(options.keychain, SyncKeychain::Colored) {
+            // before registering the new TXOs, so the ones paying a script watched again get
+            // flagged
+            let mut pending_witness_scripts = pending_witness_scripts;
+            self.drop_db_txos_of_replaced_txs(&mut pending_witness_scripts)?;
             self.update_db_colored_txos_from_bdk(include_spent, &pending_witness_scripts)?;
         }
 
@@ -6453,6 +6662,33 @@ impl Wallet {
         };
         let matcher = transfer.receive_matcher(blinding)?;
 
+        // the blinded UTXO is gone, or marked as not existing, if the TX creating it was replaced
+        // before confirming. One not existing for another reason is fine: its TX is not one the
+        // BDK wallet dropped
+        let blinded_utxo_idx = match transfer.recipient_type {
+            Some(RecipientTypeFull::Blind { ref unblinded_utxo }) => {
+                match self.database.get_txo(unblinded_utxo)? {
+                    Some(txo) if txo.exists || !self.bdk_dropped_tx(&txo.txid) => Some(txo.idx),
+                    _ => {
+                        warn!(
+                            self.logger,
+                            "The blinded UTXO {unblinded_utxo} does not exist anymore"
+                        );
+                        return self
+                            ._refuse_consignment_async(
+                                data,
+                                transfer,
+                                recipient_seed,
+                                updated_batch_transfer,
+                                mint_known,
+                            )
+                            .await;
+                    }
+                }
+            }
+            _ => None,
+        };
+
         debug!(self.logger, "Validating consignment...");
         let schema_rules = asset_schema.schema_rules();
         let safe_height =
@@ -7058,11 +7294,8 @@ impl Wallet {
         updated_batch_transfer.txid = ActiveValue::Set(Some(txid.clone()));
 
         let utxo_idx = match transfer.recipient_type {
-            Some(RecipientTypeFull::Blind { ref unblinded_utxo }) => {
-                self.database
-                    .get_txo(unblinded_utxo)?
-                    .expect("utxo must exist")
-                    .idx
+            Some(RecipientTypeFull::Blind { .. }) => {
+                blinded_utxo_idx.expect("checked for blind receives")
             }
             Some(RecipientTypeFull::Witness { .. }) => {
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
@@ -12661,6 +12894,47 @@ pub(crate) mod send_end_tests {
         let txid = tx.compute_txid().to_string();
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 0)]);
         txid
+    }
+
+    // An incoming TX stays expected by every sync until it confirms, so a fast sync keeps
+    // checking it after the receive it pays has settled; the wallet's own TXs are left out
+    #[test]
+    fn syncs_expect_incoming_unconfirmed_txs() {
+        let mut wallet = make_test_wallet();
+        let script = new_script(&mut wallet);
+        let incoming = Txid::from_str(&apply_tx_paying(&mut wallet, &[script.clone()])).unwrap();
+        assert_eq!(
+            wallet.incoming_unconfirmed_spk_txids(KeychainKind::External),
+            vec![(script.clone(), incoming)]
+        );
+        assert!(
+            wallet
+                .incoming_unconfirmed_spk_txids(KeychainKind::Internal)
+                .is_empty()
+        );
+
+        // a TX of the wallet spending the incoming output is not expected
+        let change = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let own = BdkTransaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: OutPoint::new(incoming, 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(500),
+                script_pubkey: change,
+            }],
+        };
+        wallet.bdk_wallet.apply_unconfirmed_txs([(own, 1)]);
+        assert_eq!(
+            wallet.incoming_unconfirmed_spk_txids(KeychainKind::External),
+            vec![(script, incoming)]
+        );
     }
 
     // rgb-lib skips only the inputs of a waiting send and checks every existing unspent DB TXO
