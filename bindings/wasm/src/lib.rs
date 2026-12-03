@@ -144,16 +144,6 @@ fn set_close_method(obj: &JsValue, close_method: &impl std::fmt::Debug) -> Resul
     Ok(())
 }
 
-/// Serialize to JsValue as [`to_js`] does, with maps as plain objects (e.g. the attachments of a
-/// UDA token).
-fn to_js_objects<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
-    let serializer = serde_wasm_bindgen::Serializer::new()
-        .serialize_large_number_types_as_bigints(true)
-        .serialize_maps_as_objects(true);
-    val.serialize(&serializer)
-        .map_err(|e| JsValue::from_str(&e.to_string()))
-}
-
 /// Parse a `{ bytes: Uint8Array, mime: string }` media.
 fn js_to_media_input(value: &JsValue) -> Result<rgb_lib_wasm::wallet::MediaInput, JsValue> {
     let bytes = js_sys::Reflect::get(value, &"bytes".into())?;
@@ -544,21 +534,24 @@ impl WasmWallet {
     ///
     /// `media_js` is `{ bytes: Uint8Array, mime: string }` or `null`, `attachments_js` an array of
     /// them (at most 20).
-    #[wasm_bindgen(js_name = "issueAssetUda")]
+    #[wasm_bindgen(js_name = "issueAssetUda", unchecked_return_type = "AssetUDA")]
     pub fn issue_asset_uda(
         &self,
         ticker: &str,
         name: &str,
         details: Option<String>,
-        precision: u8,
-        media_js: JsValue,
-        attachments_js: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "MediaInput | null")] media: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "MediaInput[]")] attachments: JsValue,
     ) -> Result<JsValue, JsValue> {
-        let media = js_to_media_input_opt(&media_js)?;
-        if !js_sys::Array::is_array(&attachments_js) {
-            return Err(JsValue::from_str("Invalid attachments: expected an array"));
+        let precision: u8 = from_js(precision, "precision")?;
+        let media = js_to_media_input_opt(&media)?;
+        if !js_sys::Array::is_array(&attachments) {
+            return Err(js_err(rgb_lib_wasm::Error::InvalidAttachments {
+                details: "expected an array".to_string(),
+            }));
         }
-        let attachments = js_sys::Array::from(&attachments_js)
+        let attachments = js_sys::Array::from(&attachments)
             .iter()
             .map(|a| js_to_media_input(&a))
             .collect::<Result<Vec<_>, JsValue>>()?;
@@ -573,37 +566,37 @@ impl WasmWallet {
                 media,
                 attachments,
             )
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        to_js_objects(&asset)
+            .map_err(js_err)?;
+        to_js(&asset)
     }
 
     /// Issue a new CFA (Collectible Fungible Asset).
     ///
     /// `amounts_js` is a JS array of u64 values, `media_js` is
     /// `{ bytes: Uint8Array, mime: string }` or `null`.
-    #[wasm_bindgen(js_name = "issueAssetCfa")]
+    #[wasm_bindgen(js_name = "issueAssetCfa", unchecked_return_type = "AssetCFA")]
     pub fn issue_asset_cfa(
         &self,
         name: &str,
         details: Option<String>,
-        precision: u8,
-        amounts_js: JsValue,
-        media_js: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "MediaInput | null")] media: JsValue,
     ) -> Result<JsValue, JsValue> {
-        let amounts: Vec<u64> = serde_wasm_bindgen::from_value(amounts_js)
-            .map_err(|e| JsValue::from_str(&format!("Invalid amounts array: {e}")))?;
-        let media = js_to_media_input_opt(&media_js)?;
+        let precision: u8 = from_js(precision, "precision")?;
+        let amounts: Vec<u64> = from_js(amounts, "amounts array")?;
+        let media = js_to_media_input_opt(&media)?;
         let asset = self
             .inner
             .borrow_mut()
             .issue_asset_cfa(name.to_string(), details, precision, amounts, media)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        to_js_objects(&asset)
+            .map_err(js_err)?;
+        to_js(&asset)
     }
 
     /// Return the bytes of the media with the given hex digest, or `null` if the wallet does not
     /// have them.
-    #[wasm_bindgen(js_name = "getMedia")]
+    #[wasm_bindgen(js_name = "getMedia", unchecked_return_type = "Uint8Array | null")]
     pub fn get_media(&self, digest: &str) -> JsValue {
         match self.inner.borrow().get_media(digest) {
             Some(bytes) => js_sys::Uint8Array::from(&bytes[..]).into(),
@@ -2414,10 +2407,6 @@ export interface PresignedReceive {
 }
 "#;
 
-fn js_err(e: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&e.to_string())
-}
-
 fn js_to_amount(value: JsValue, what: &str) -> Result<u64, JsValue> {
     match value.as_string() {
         Some(s) => s.parse::<u64>().map_err(|e| e.to_string()),
@@ -2437,7 +2426,7 @@ fn js_to_online(value: JsValue) -> Result<Online, JsValue> {
 }
 
 /// Pre-signed sales ("instant offers").
-#[wasm_bindgen]
+#[wasm_bindgen(js_class = "Wallet")]
 impl WasmWallet {
     /// List `amount` of the NIA asset `assetId` held on `outpoint` ("txid:vout") for `priceSats`,
     /// paid to `payoutScript` (hex) with the output's own sats. The output must hold exactly that
@@ -2446,12 +2435,16 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "presignSale", unchecked_return_type = "PresignedOffer")]
     pub async fn presign_sale(
         &self,
-        online: JsValue,
-        asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
         #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
         outpoint: String,
-        payout_script: String,
-        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] price_sats: JsValue,
+        #[wasm_bindgen(js_name = "payoutScript")] payout_script: String,
+        #[wasm_bindgen(
+            js_name = "priceSats",
+            unchecked_param_type = "number | bigint | string"
+        )]
+        price_sats: JsValue,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let amount = js_to_amount(amount, "amount")?;
@@ -2478,7 +2471,10 @@ impl WasmWallet {
         js_name = "syncPresignedOffers",
         unchecked_return_type = "PresignedOffer[]"
     )]
-    pub async fn sync_presigned_offers(&self, online: JsValue) -> Result<JsValue, JsValue> {
+    pub async fn sync_presigned_offers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+    ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let mut wallet = self.inner.borrow_mut();
         let changed = wallet.sync_presigned_offers(online).await.map_err(js_err)?;
@@ -2491,7 +2487,7 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "markOutpointSpent")]
     pub async fn mark_outpoint_spent(
         &self,
-        online: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
         outpoint: String,
     ) -> Result<bool, JsValue> {
         let online = js_to_online(online)?;
@@ -2516,7 +2512,10 @@ impl WasmWallet {
         js_name = "getPresignedOffer",
         unchecked_return_type = "PresignedOffer | undefined"
     )]
-    pub fn get_presigned_offer(&self, seller_outpoint: String) -> Result<JsValue, JsValue> {
+    pub fn get_presigned_offer(
+        &self,
+        #[wasm_bindgen(js_name = "sellerOutpoint")] seller_outpoint: String,
+    ) -> Result<JsValue, JsValue> {
         match self.inner.borrow().get_presigned_offer(seller_outpoint) {
             Some(offer) => to_js(&offer),
             None => Ok(JsValue::UNDEFINED),
@@ -2529,7 +2528,10 @@ impl WasmWallet {
         js_name = "cancelPresignedOffer",
         unchecked_return_type = "PresignedOffer"
     )]
-    pub fn cancel_presigned_offer(&self, seller_outpoint: String) -> Result<JsValue, JsValue> {
+    pub fn cancel_presigned_offer(
+        &self,
+        #[wasm_bindgen(js_name = "sellerOutpoint")] seller_outpoint: String,
+    ) -> Result<JsValue, JsValue> {
         let offer = self
             .inner
             .borrow()
@@ -2564,7 +2566,7 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "setPresignedReceives")]
     pub fn set_presigned_receives(
         &self,
-        #[wasm_bindgen(unchecked_param_type = "string[]")] recipient_ids: JsValue,
+        #[wasm_bindgen(js_name = "recipientIds", unchecked_param_type = "string[]")] recipient_ids: JsValue,
     ) -> Result<(), JsValue> {
         let ids = js_to_strings(recipient_ids, "recipient IDs")?;
         self.inner
@@ -2605,13 +2607,13 @@ impl WasmWallet {
     #[allow(clippy::too_many_arguments)]
     pub async fn presigned_buy_begin(
         &self,
-        online: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
         template: String,
         consignment: Vec<u8>,
-        asset_id: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
         #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
-        recipient_id: String,
-        fee_rate: u64,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
+        #[wasm_bindgen(js_name = "feeRate")] fee_rate: u64,
         #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
         #[wasm_bindgen(unchecked_param_type = "Record<string, string> | undefined")] media: JsValue,
     ) -> Result<JsValue, JsValue> {
@@ -2658,11 +2660,11 @@ impl WasmWallet {
     )]
     pub async fn presigned_buy_end(
         &self,
-        online: JsValue,
-        signed_psbt: String,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "signedPsbt")] signed_psbt: String,
         template: String,
         consignment: Vec<u8>,
-        recipient_id: String,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
         broadcast: bool,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
@@ -2690,8 +2692,8 @@ impl WasmWallet {
     )]
     pub async fn accept_presigned_receive(
         &self,
-        online: JsValue,
-        recipient_id: String,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
         consignment: Vec<u8>,
         broadcast: bool,
     ) -> Result<JsValue, JsValue> {
@@ -2723,9 +2725,9 @@ pub fn presigned_listing_info(psbt: &str) -> Result<JsValue, JsValue> {
 pub fn presigned_buy_psbt(
     template: &str,
     #[wasm_bindgen(unchecked_param_type = "PresignedInput[]")] inputs: JsValue,
-    seal_script: &str,
+    #[wasm_bindgen(js_name = "sealScript")] seal_script: &str,
     #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
-    seller_tx: Option<String>,
+    #[wasm_bindgen(js_name = "sellerTx")] seller_tx: Option<String>,
 ) -> Result<String, JsValue> {
     let inputs: Vec<rgb_lib_wasm::wallet::presigned::PresignedInput> =
         serde_wasm_bindgen::from_value(inputs)
@@ -2748,8 +2750,8 @@ pub fn presigned_buy_psbt(
 #[wasm_bindgen(js_name = "checkPresignedFinal")]
 pub fn check_presigned_final(
     template: &str,
-    tx_hex: &str,
-    seal_script: &str,
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
+    #[wasm_bindgen(js_name = "sealScript")] seal_script: &str,
 ) -> Result<String, JsValue> {
     rgb_lib_wasm::wallet::presigned::check_presigned_final(template, tx_hex, seal_script)
         .map_err(js_err)
@@ -2759,8 +2761,8 @@ pub fn check_presigned_final(
 #[wasm_bindgen(js_name = "completePresignedConsignment")]
 pub fn complete_presigned_consignment(
     consignment: &[u8],
-    template_txid: &str,
-    tx_hex: &str,
+    #[wasm_bindgen(js_name = "templateTxid")] template_txid: &str,
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
 ) -> Result<Vec<u8>, JsValue> {
     rgb_lib_wasm::wallet::presigned::complete_presigned_consignment(
         consignment,
@@ -2778,10 +2780,10 @@ pub fn complete_presigned_consignment(
 )]
 pub fn check_presigned_consignment(
     consignment: &[u8],
-    tx_hex: &str,
-    asset_id: &str,
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
+    #[wasm_bindgen(js_name = "assetId")] asset_id: &str,
     #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
-    network: &str,
+    #[wasm_bindgen(unchecked_param_type = "BitcoinNetwork")] network: &str,
 ) -> Result<JsValue, JsValue> {
     let amount = js_to_amount(amount, "amount")?;
     let bitcoin_network = network

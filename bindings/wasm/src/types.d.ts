@@ -29,7 +29,7 @@ export interface BackupStore {
     list(namespace: string): string[] | Promise<string[]>;
 }
 
-export type AssetSchema = "Nia" | "Ifa" | "Bfa";
+export type AssetSchema = "Nia" | "Uda" | "Cfa" | "Ifa" | "Bfa";
 
 export interface AssignmentsCollection {
     fungible: bigint;
@@ -404,6 +404,54 @@ export interface AssetIFA extends AssetCommon {
     rejectList: RgbRejectListInfo | null;
 }
 
+export interface EmbeddedMedia {
+    mime: string;
+    data: Uint8Array;
+}
+
+export interface ProofOfReserves {
+    utxo: Outpoint;
+    proof: Uint8Array;
+}
+
+/** The token of a UDA, keyed attachments by their index. */
+export interface Token {
+    index: number;
+    ticker: string | null;
+    name: string | null;
+    details: string | null;
+    embeddedMedia: EmbeddedMedia | null;
+    media: Media | null;
+    attachments: Record<number, Media>;
+    reserves: ProofOfReserves | null;
+}
+
+/** The token of a UDA as listed: whether it embeds media and has reserves, not their data. */
+export interface TokenLight {
+    index: number;
+    ticker: string | null;
+    name: string | null;
+    details: string | null;
+    embeddedMedia: boolean;
+    media: Media | null;
+    attachments: Record<number, Media>;
+    reserves: boolean;
+}
+
+export interface AssetUDA extends AssetCommon {
+    token: TokenLight | null;
+}
+
+export interface AssetCFA extends Omit<AssetCommon, "ticker"> {
+    issuedSupply: bigint;
+}
+
+/** A media file to issue with an asset. */
+export interface MediaInput {
+    bytes: Uint8Array;
+    mime: string;
+}
+
 export interface AssetBFA extends AssetCommon {
     knownCirculatingSupply: bigint;
     bridgeLocation: RgbBridgeLocationInfo;
@@ -412,6 +460,8 @@ export interface AssetBFA extends AssetCommon {
 
 export interface Assets {
     nia: AssetNIA[] | null;
+    uda: AssetUDA[] | null;
+    cfa: AssetCFA[] | null;
     ifa: AssetIFA[] | null;
     bfa: AssetBFA[] | null;
 }
@@ -426,6 +476,7 @@ export interface Metadata {
     precision: number;
     ticker: string | null;
     details: string | null;
+    token: Token | null;
     bridgeLocation: RgbBridgeLocationInfo | null;
     rejectList: RgbRejectListInfo | null;
     linkedFromContract: string | null;
