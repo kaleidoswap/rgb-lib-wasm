@@ -643,7 +643,7 @@ fn verify_witness_commitment(
 }
 
 /// Build the inspection details of the genesis of an asset with the given schema.
-fn genesis_info(
+pub(crate) fn genesis_info(
     contract_id: ContractId,
     asset_schema: AssetSchema,
     genesis: &Genesis,

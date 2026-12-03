@@ -279,6 +279,14 @@ pub(crate) fn upgrade_legacy_snapshot(json: &mut serde_json::Value) -> bool {
         .entry("address_reuse_colored_auto")
         .or_insert(json!(false));
 
+    upgrade_legacy_reservations(json);
+    true
+}
+
+/// Rebuild input reservations that older wallet databases computed on the fly.
+pub(super) fn upgrade_legacy_reservations(json: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+
     let artifact_inputs = |txid: &str| -> Vec<Value> {
         json.pointer(&format!("/transfer_artifacts/{txid}/inputs"))
             .and_then(Value::as_array)
@@ -340,7 +348,6 @@ pub(crate) fn upgrade_legacy_snapshot(json: &mut serde_json::Value) -> bool {
     if let Some(db) = json.get_mut("db").and_then(Value::as_object_mut) {
         db.entry("reserved_txos").or_insert(Value::Array(reserved));
     }
-    true
 }
 
 /// Decode a snapshot. Check the manifest version first, as rgb-lib does.

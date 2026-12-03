@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use crate::error::InternalError;
 
+mod ks3_assets;
+mod ks3_state;
+
 pub(crate) const BACKUP_VERSION: u8 = 1;
 /// 24-byte nonce for XChaCha20Poly1305 (single-shot mode).
 const NONCE_LEN: usize = 24;
@@ -207,7 +210,26 @@ impl super::Wallet {
     }
 
     /// Restore the wallet and the RGB stock from a backup payload. Both restore paths use it.
+    fn restore_json_payload(&mut self, json: &[u8]) -> Result<(), Error> {
+        let value = serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)?;
+        let (payload, stock) = if is_ks3_payload(&value) {
+            let (payload, stock) = self.read_ks3_backup(value)?;
+            (payload, Some(stock))
+        } else {
+            (parse_manifest_payload(value)?, None)
+        };
+        self.restore_with_stock(payload, stock)
+    }
+
     fn restore_payload(&mut self, payload: WalletBackupPayload) -> Result<(), Error> {
+        self.restore_with_stock(payload, None)
+    }
+
+    fn restore_with_stock(
+        &mut self,
+        payload: WalletBackupPayload,
+        stock: Option<crate::utils::MemStock>,
+    ) -> Result<(), Error> {
         if payload.manifest.bitcoin_network != self.wallet_data.bitcoin_network {
             return Err(Error::BitcoinNetworkMismatch);
         }
@@ -232,7 +254,104 @@ impl super::Wallet {
             manifest: payload.manifest,
             backup_versions: self.backup_versions.borrow().clone(),
         };
-        self.restore_from_snapshot(snapshot)
+        self.restore_snapshot(snapshot, stock)
+    }
+
+    /// ks.3.1 saved the wallet's BDK descriptors but did not yet write a manifest.
+    fn read_ks3_backup(
+        &self,
+        mut value: serde_json::Value,
+    ) -> Result<(WalletBackupPayload, crate::utils::MemStock), Error> {
+        use bdk_wallet::KeychainKind;
+
+        let fields = value.as_object_mut().ok_or(Error::InvalidBackup)?;
+        let db = fields["db"].as_object().ok_or(Error::InvalidBackup)?;
+        if [
+            "reserved_txos",
+            "invoices",
+            "next_invoice_idx",
+            "presigned_offers",
+            "presigned_reserved",
+            "presigned_receives",
+            "tokens",
+        ]
+        .iter()
+        .any(|key| db.contains_key(*key))
+        {
+            return Err(Error::InvalidBackup);
+        }
+        // Pinned addresses are no longer used. BDK retains their revealed derivation indices.
+        let _: std::collections::HashMap<KeychainKind, u32> = serde_json::from_value(
+            fields
+                .remove("reuse_address_index")
+                .ok_or(Error::InvalidBackup)?,
+        )
+        .map_err(|_| Error::InvalidBackup)?;
+        fields.insert(
+            "manifest".into(),
+            serde_json::to_value(super::WalletManifest::new(&self.wallet_data, &self.keys))
+                .map_err(InternalError::from)?,
+        );
+        fields.insert("media".into(), serde_json::json!({}));
+        fields.insert("pending_mint_locks".into(), serde_json::json!({}));
+        let stock = super::idb_store::deserialize_stock(
+            value["rgb_store"].as_str().ok_or(Error::InvalidBackup)?,
+        )
+        .map_err(|_| Error::InvalidBackup)?;
+        ks3_assets::upgrade_assets(&mut value, &stock)?;
+        ks3_state::upgrade_state(&mut value)?;
+        super::idb_store::upgrade_legacy_reservations(&mut value);
+        let payload: WalletBackupPayload =
+            serde_json::from_value(value).map_err(|_| Error::InvalidBackup)?;
+        let bdk = payload.bdk_changeset.as_ref().ok_or(Error::InvalidBackup)?;
+        if bdk.network.ok_or(Error::InvalidBackup)? != self.bdk_wallet.network() {
+            return Err(Error::BitcoinNetworkMismatch);
+        }
+        for (keychain, saved) in [
+            (KeychainKind::External, &bdk.descriptor),
+            (KeychainKind::Internal, &bdk.change_descriptor),
+        ] {
+            let saved = saved.as_ref().ok_or(Error::InvalidBackup)?;
+            let requested = self.bdk_wallet.public_descriptor(keychain);
+            if saved != requested {
+                let digest = |descriptor: String| {
+                    hex::encode(crate::encryption::sha256_digest(descriptor.as_bytes()))
+                };
+                return Err(Error::WalletSettingMismatch {
+                    setting: format!("{keychain:?} descriptor digest"),
+                    expected: digest(saved.to_string()),
+                    provided: digest(requested.to_string()),
+                });
+            }
+        }
+        // BDK represents public Signet and Mutinynet with the same network and genesis.
+        // RGB contract genesis and recipient IDs distinguish them. Refuse an ambiguous file.
+        if self.bdk_wallet.network() == bdk_wallet::bitcoin::Network::Signet {
+            let mut have_network = false;
+            let mut check_network = |network| {
+                if network != self.wallet_data.bitcoin_network {
+                    return Err(Error::BitcoinNetworkMismatch);
+                }
+                have_network = true;
+                Ok(())
+            };
+            for contract in stock.contracts() {
+                let info = contract.map_err(|_| Error::InvalidBackup)?;
+                check_network(crate::BitcoinNetwork::try_from(info.chain_net)?)?;
+            }
+            for transfer in payload.db.iter_transfers()? {
+                if let Some(id) = transfer.recipient_id {
+                    check_network(crate::no_wallet::RecipientInfo::new(id)?.network)?;
+                }
+            }
+            if !have_network {
+                return Err(Error::UnsupportedLegacyBackupState {
+                    details: "no RGB contract or recipient identifies the exact Signet network"
+                        .into(),
+                });
+            }
+        }
+        Ok((payload, stock))
     }
 
     /// Returns true if the wallet has been modified since the last backup.
@@ -247,8 +366,35 @@ impl super::Wallet {
 /// Parse a backup payload, upgrading one made by 1.0.0-ks.9 or older (see
 /// [`super::idb_store::upgrade_legacy_snapshot`]).
 fn parse_payload(json: &[u8]) -> Result<WalletBackupPayload, Error> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)?;
+    let value = serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)?;
+    if is_ks3_payload(&value) {
+        return Err(Error::UnsupportedLegacyBackupState {
+            details:
+                "this backup needs the original wallet keys; open the wallet and restore into it"
+                    .into(),
+        });
+    }
+    parse_manifest_payload(value)
+}
+
+fn is_ks3_payload(value: &serde_json::Value) -> bool {
+    const KS3_FIELDS: &[&str] = &[
+        "db",
+        "bdk_changeset",
+        "rgb_store",
+        "reuse_address_index",
+        "transfer_artifacts",
+        "received_consignments",
+        "received_consignment_meta",
+        "received_signed_txs",
+        "received_mints",
+    ];
+    value.as_object().is_some_and(|fields| {
+        fields.len() == KS3_FIELDS.len() && KS3_FIELDS.iter().all(|k| fields.contains_key(*k))
+    })
+}
+
+fn parse_manifest_payload(mut value: serde_json::Value) -> Result<WalletBackupPayload, Error> {
     super::idb_store::upgrade_legacy_snapshot(&mut value);
     serde_json::from_value(value).map_err(|_| Error::InvalidBackup)
 }
@@ -258,8 +404,12 @@ pub(crate) fn open_backup(
     backup_bytes: &[u8],
     password: &str,
 ) -> Result<WalletBackupPayload, Error> {
+    parse_payload(&decrypt_backup(backup_bytes, password)?)
+}
+
+fn decrypt_backup(backup_bytes: &[u8], password: &str) -> Result<Vec<u8>, Error> {
     let (pub_data, ciphertext) = decode_backup(backup_bytes)?;
-    parse_payload(&decrypt_payload(ciphertext, password, &pub_data)?)
+    decrypt_payload(ciphertext, password, &pub_data)
 }
 
 /// Build the wallet of a backup payload in `data_dir`.
@@ -274,6 +424,8 @@ pub(crate) fn wallet_from_payload(
 }
 
 /// Restore an encrypted backup into `data_dir`. Open the wallet with [`super::Wallet::load`].
+/// A ks.3.1 file requires the keys of its original wallet. Open that wallet and use
+/// [`super::Wallet::restore_backup_into`] to check the file against its keys and network.
 /// A key that already holds a value gives [`Error::WalletDirAlreadyExists`].
 pub async fn restore_backup(
     backup_bytes: &[u8],
@@ -431,7 +583,7 @@ impl super::Wallet {
         backup_bytes: &[u8],
         password: &str,
     ) -> Result<(), Error> {
-        self.restore_payload(open_backup(backup_bytes, password)?)?;
+        self.restore_json_payload(&decrypt_backup(backup_bytes, password)?)?;
         self.flush().await?;
         super::idb_store::request_persistent_storage();
         Ok(())
@@ -452,7 +604,7 @@ impl super::Wallet {
         crate::abort::end(async {
             let payload_json =
                 decode_backup_blob(&stored.value, &self.keys.master_fingerprint, &target.key)?;
-            self.restore_payload(parse_payload(&payload_json)?)?;
+            self.restore_json_payload(&payload_json)?;
             self.backup_versions
                 .borrow_mut()
                 .insert(target.id.clone(), stored.version);
@@ -1270,6 +1422,12 @@ mod tests {
         }
         assert_eq!(*restored.media.borrow(), *wallet.media.borrow());
         assert_eq!(restored.media.borrow().len(), 4);
+
+        let mixed_format = serde_json::to_vec(&ks3_test_payload(&wallet)).unwrap();
+        assert!(matches!(
+            restored.restore_json_payload(&mixed_format),
+            Err(Error::InvalidBackup)
+        ));
     }
 
     // A wallet with one transfer, its artifacts and received data.
@@ -1309,6 +1467,145 @@ mod tests {
         let source = make_test_wallet_with_singlesig_keys(keys);
         *source.rgb_stock.borrow_mut() = Some(MemStock::default());
         serde_json::from_slice(&source.serialize_backup_payload().unwrap()).unwrap()
+    }
+
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    fn ks3_test_payload(wallet: &super::super::Wallet) -> serde_json::Value {
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&wallet.serialize_backup_payload().unwrap()).unwrap();
+        let fields = data.as_object_mut().unwrap();
+        for key in ["manifest", "media", "pending_mint_locks"] {
+            fields.remove(key);
+        }
+        fields.insert("reuse_address_index".into(), serde_json::json!({}));
+        let db = data["db"].as_object_mut().unwrap();
+        for key in [
+            "reserved_txos",
+            "invoices",
+            "next_invoice_idx",
+            "presigned_offers",
+            "presigned_reserved",
+            "presigned_receives",
+            "tokens",
+        ] {
+            db.remove(key);
+        }
+        for asset in db["assets"].as_array_mut().unwrap() {
+            let asset = asset.as_object_mut().unwrap();
+            asset.remove("bridge_location");
+            asset.remove("reject_list");
+            asset.insert("reject_list_url".into(), serde_json::Value::Null);
+        }
+        for batch in db["batch_transfers"].as_array_mut().unwrap() {
+            batch.as_object_mut().unwrap().remove("unsigned_psbt");
+        }
+        if let Some(info) = db["backup_info"].as_object_mut() {
+            info.insert("last_backup_timestamp".into(), serde_json::json!(""));
+            info.insert(
+                "last_operation_timestamp".into(),
+                serde_json::json!("2026-12-03T14:01:19.83Z"),
+            );
+        }
+        data
+    }
+
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    #[test]
+    fn ks3_backup_restores_nia_and_checks_exact_network_and_keys() {
+        use crate::BitcoinNetwork::{Signet, SignetCustom};
+        use crate::wallet::offline::test_wallet::add_fake_txos;
+        use crate::wallet::{SinglesigKeys, Wallet};
+
+        let keys = crate::keys::generate_keys(SignetCustom, crate::WitnessVersion::Taproot);
+        let make = |keys: &crate::keys::Keys, network| {
+            let mut data = crate::wallet::offline::test_wallet::make_test_wallet().wallet_data;
+            data.bitcoin_network = network;
+            Wallet::build(data, SinglesigKeys::from_keys(keys, None)).unwrap()
+        };
+        let source = make(&keys, SignetCustom);
+        let empty = serde_json::to_vec(&ks3_test_payload(&source)).unwrap();
+        assert!(matches!(
+            make(&keys, SignetCustom).restore_json_payload(&empty),
+            Err(Error::UnsupportedLegacyBackupState { .. })
+        ));
+        add_fake_txos(&source);
+        let asset = source
+            .issue_asset_nia(s!("NIA"), s!("Legacy NIA"), 0, vec![941])
+            .unwrap();
+        let payload = ks3_test_payload(&source);
+        let json = serde_json::to_vec(&payload).unwrap();
+        assert!(matches!(
+            parse_payload(&json),
+            Err(Error::UnsupportedLegacyBackupState { .. })
+        ));
+        let mut same = make(&keys, SignetCustom);
+        let (ciphertext, metadata) = encrypt_payload(&json, "pw").unwrap();
+        let bytes = encode_backup(&ciphertext, &metadata).unwrap();
+        crate::block_on(same.restore_backup_into(&bytes, "pw")).unwrap();
+        assert_eq!(
+            same.get_asset_balance(asset.asset_id).unwrap().spendable,
+            941
+        );
+        assert!(same.backup_info().unwrap());
+
+        let mut wrong_network = make(&keys, Signet);
+        let before = wrong_network.serialize_backup_payload().unwrap();
+        assert!(matches!(
+            wrong_network.restore_json_payload(&json),
+            Err(Error::BitcoinNetworkMismatch)
+        ));
+        assert_eq!(before, wrong_network.serialize_backup_payload().unwrap());
+
+        let mut other = make(
+            &crate::keys::generate_keys(SignetCustom, crate::WitnessVersion::Taproot),
+            SignetCustom,
+        );
+        let before = other.serialize_backup_payload().unwrap();
+        assert!(matches!(
+            other.restore_json_payload(&json),
+            Err(Error::WalletSettingMismatch { .. })
+        ));
+        assert_eq!(before, other.serialize_backup_payload().unwrap());
+
+        let mut partial = payload;
+        partial["bdk_changeset"]["change_descriptor"] =
+            ks3_test_payload(&other)["bdk_changeset"]["change_descriptor"].clone();
+        let before = same.serialize_backup_payload().unwrap();
+        assert!(matches!(
+            same.restore_json_payload(&serde_json::to_vec(&partial).unwrap()),
+            Err(Error::WalletSettingMismatch { .. })
+        ));
+        assert_eq!(before, same.serialize_backup_payload().unwrap());
+    }
+
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    #[test]
+    fn ks3_backup_requires_an_unambiguous_format_and_wallet_identity() {
+        use crate::wallet::offline::test_wallet::make_test_wallet;
+        let mut wallet = make_test_wallet();
+        *wallet.rgb_stock.borrow_mut() = Some(crate::utils::MemStock::default());
+        let before = wallet.serialize_backup_payload().unwrap();
+        let mut data = ks3_test_payload(&wallet);
+        let mut mixed = data.clone();
+        mixed["db"]["presigned_offers"] = serde_json::json!([]);
+        assert!(matches!(
+            wallet.restore_json_payload(&serde_json::to_vec(&mixed).unwrap()),
+            Err(Error::InvalidBackup)
+        ));
+        data["bdk_changeset"] = serde_json::Value::Null;
+        assert!(
+            wallet
+                .restore_json_payload(&serde_json::to_vec(&data).unwrap())
+                .is_err()
+        );
+        let mut damaged: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        damaged.as_object_mut().unwrap().remove("manifest");
+        assert!(
+            wallet
+                .restore_json_payload(&serde_json::to_vec(&damaged).unwrap())
+                .is_err()
+        );
+        assert_eq!(before, wallet.serialize_backup_payload().unwrap());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

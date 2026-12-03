@@ -5941,16 +5941,27 @@ impl Wallet {
     /// Restore wallet state from an IndexedDB snapshot.
     /// It refuses a snapshot of other fixed settings with [`Error::WalletSettingMismatch`].
     /// It changes nothing when it fails.
-    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
     pub(crate) fn restore_from_snapshot(
         &mut self,
         snapshot: super::idb_store::WalletSnapshot,
     ) -> Result<(), Error> {
+        self.restore_snapshot(snapshot, None)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
+    pub(super) fn restore_snapshot(
+        &mut self,
+        snapshot: super::idb_store::WalletSnapshot,
+        decoded_stock: Option<crate::utils::MemStock>,
+    ) -> Result<(), Error> {
         snapshot
             .manifest
             .check_settings_unchanged(&self.wallet_data, &self.keys)?;
-        let stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
-            .map_err(|details| Error::Internal { details })?;
+        let stock = match decoded_stock {
+            Some(stock) => stock,
+            None => super::idb_store::deserialize_stock(&snapshot.rgb_store)
+                .map_err(|details| Error::Internal { details })?,
+        };
         let mut runtime = RgbRuntime::default();
         runtime.stock = stock;
         import_supported_schemas(&mut runtime, &self.wallet_data.supported_schemas)?;
