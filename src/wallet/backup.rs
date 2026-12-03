@@ -421,6 +421,22 @@ impl super::Wallet {
         self.backup_to_store().await.map(Some)
     }
 
+    /// Restore, into this wallet, the state of an encrypted backup made by
+    /// [`Wallet::backup`](super::Wallet::backup) of the same wallet (same keys and fixed
+    /// settings), as [`Wallet::restore_from_store`] does with the backup store. A backup of an
+    /// older version is upgraded. A failed restore changes nothing, unless only the save fails:
+    /// then the restored state stays in memory and the call returns [`Error::Database`].
+    pub async fn restore_backup_into(
+        &mut self,
+        backup_bytes: &[u8],
+        password: &str,
+    ) -> Result<(), Error> {
+        self.restore_payload(open_backup(backup_bytes, password)?)?;
+        self.flush().await?;
+        super::idb_store::request_persistent_storage();
+        Ok(())
+    }
+
     /// Download and restore wallet state from the configured backup store.
     /// A failed restore changes nothing, unless only the save fails.
     /// Then the restored state stays in memory and the call returns [`Error::Database`].
@@ -1176,6 +1192,53 @@ mod tests {
     }
 
     // The backup, which VSS shares, carries the tokens of UDA assets and their media.
+    // A file backup restores into a wallet of the same keys, and only into one
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_file_backup_restores_into_the_same_wallet_only() {
+        use crate::AssetSchema;
+        use crate::keys::generate_keys;
+        use crate::wallet::offline::test_wallet::{issue_uda_and_cfa, issuing_wallet};
+
+        let keys = generate_keys(
+            crate::BitcoinNetwork::Regtest,
+            crate::WitnessVersion::Taproot,
+        );
+        let mut wallet = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
+        issue_uda_and_cfa(&mut wallet);
+        let payload = wallet.serialize_backup_payload().unwrap();
+        let (ciphertext, pub_data) = encrypt_payload(&payload, "pw").unwrap();
+        let bytes = encode_backup(&ciphertext, &pub_data).unwrap();
+
+        let mut restored = issuing_wallet(&keys, AssetSchema::VALUES.to_vec());
+        restored
+            .restore_payload(open_backup(&bytes, "pw").unwrap())
+            .unwrap();
+        assert_eq!(
+            restored.list_assets(vec![]).unwrap(),
+            wallet.list_assets(vec![]).unwrap()
+        );
+
+        let other_keys = generate_keys(
+            crate::BitcoinNetwork::Regtest,
+            crate::WitnessVersion::Taproot,
+        );
+        let mut other = issuing_wallet(&other_keys, AssetSchema::VALUES.to_vec());
+        assert!(
+            other
+                .restore_payload(open_backup(&bytes, "pw").unwrap())
+                .is_err()
+        );
+        assert!(
+            other
+                .list_assets(vec![])
+                .unwrap()
+                .uda
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
     #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
     #[test]
     fn backup_payload_keeps_tokens_and_media() {
