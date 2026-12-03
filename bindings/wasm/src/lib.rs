@@ -1101,6 +1101,15 @@ impl WasmWallet {
         self.inner.borrow_mut().get_address().map_err(js_err)
     }
 
+    /// Return a new address of the colored keychain, e.g. to pay an HTLC claim to.
+    #[wasm_bindgen(js_name = "getColoredAddress")]
+    pub fn get_colored_address(&self) -> Result<String, JsValue> {
+        self.inner
+            .borrow_mut()
+            .get_colored_address()
+            .map_err(js_err)
+    }
+
     /// Delete failed transfers. Returns true if any were deleted.
     #[wasm_bindgen(js_name = "deleteTransfers")]
     pub fn delete_transfers(
@@ -2201,8 +2210,24 @@ impl WasmWallet {
         })
     }
 
-    /// The base64 consignment of an out-of-band send (a donation `send` whose recipients name no
-    /// transport endpoint) of `assetId` committed by `txid`, to hand to the counterparty.
+    /// An out-of-band send (a donation `send` whose recipients name no transport endpoint) of
+    /// `assetId` committed by `txid`: `{ consignment, txid, recipients: [{ recipientId, vout }] }`,
+    /// consignment base64, to hand to the counterparty.
+    #[wasm_bindgen(js_name = "getOutOfBandTransfer")]
+    pub fn get_out_of_band_transfer(
+        &self,
+        txid: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let transfer = self
+            .inner
+            .borrow()
+            .get_out_of_band_transfer(&txid, &asset_id)
+            .map_err(js_err)?;
+        to_js(&transfer)
+    }
+
+    /// The base64 consignment of an out-of-band send, see `getOutOfBandTransfer`.
     #[wasm_bindgen(js_name = "getOutOfBandConsignment")]
     pub fn get_out_of_band_consignment(
         &self,
@@ -2469,6 +2494,20 @@ impl WasmAddress {
         rgb_lib_wasm::wallet::Address::new(address_string.to_string(), network).map_err(js_err)?;
         Ok(WasmAddress {})
     }
+}
+
+/// The witness recipient ID of an output script (hex) on `bitcoinNetwork`.
+#[wasm_bindgen(js_name = "recipientIdFromScriptBuf")]
+pub fn recipient_id_from_script_buf(
+    #[wasm_bindgen(js_name = "scriptHex")] script_hex: &str,
+    #[wasm_bindgen(js_name = "bitcoinNetwork")] bitcoin_network: &str,
+) -> Result<String, JsValue> {
+    let network = js_to_network(bitcoin_network)?;
+    let script = rgb_lib_wasm::bitcoin::ScriptBuf::from_hex(script_hex)
+        .map_err(|e| arg_err(format!("Invalid script: {e}")))?;
+    Ok(rgb_lib_wasm::no_wallet::recipient_id_from_script_buf(
+        script, network,
+    ))
 }
 
 /// Check whether the provided URL points to a valid RGB proxy server.
