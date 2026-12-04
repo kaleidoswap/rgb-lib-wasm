@@ -2174,7 +2174,10 @@ impl WasmWallet {
     /// asset if the wallet does not know it. `blinding` is a decimal string, a BigInt or a safe
     /// Number. Returns `{ consignment: <hex>, assignments }`. Rejects with
     /// "Insufficient confirmations: ..." while the witness is too shallow.
-    #[wasm_bindgen(js_name = "acceptHtlcConsignment", unchecked_return_type = "AcceptedHtlcLock")]
+    #[wasm_bindgen(
+        js_name = "acceptHtlcConsignment",
+        unchecked_return_type = "AcceptedHtlcLock"
+    )]
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_htlc_consignment(
         &self,
@@ -2213,7 +2216,10 @@ impl WasmWallet {
     /// An out-of-band send (a donation `send` whose recipients name no transport endpoint) of
     /// `assetId` committed by `txid`: `{ consignment, txid, recipients: [{ recipientId, vout }] }`,
     /// consignment base64, to hand to the counterparty.
-    #[wasm_bindgen(js_name = "getOutOfBandTransfer", unchecked_return_type = "OutOfBandTransfer")]
+    #[wasm_bindgen(
+        js_name = "getOutOfBandTransfer",
+        unchecked_return_type = "OutOfBandTransfer"
+    )]
     pub fn get_out_of_band_transfer(
         &self,
         txid: String,
@@ -2245,7 +2251,10 @@ impl WasmWallet {
     /// `coloringInfo` are final vouts: the PSBT must already carry its OP_RETURN (first next to
     /// a P2TR output). `expiry` is `"default"` (also when omitted), `"never"` or `{ at: <unix> }`.
     /// Returns `{ operationId, coloredPsbt, allocations }`.
-    #[wasm_bindgen(js_name = "psbtOpPrepare", unchecked_return_type = "PsbtOpPrepareResult")]
+    #[wasm_bindgen(
+        js_name = "psbtOpPrepare",
+        unchecked_return_type = "PsbtOpPrepareResult"
+    )]
     pub async fn psbt_op_prepare(
         &self,
         psbt: String,
@@ -2374,7 +2383,10 @@ impl WasmWallet {
 
     /// Reconcile an operation with its batch transfer and return its status
     /// (`"prepared"`, `"applied"`, `"failed"` or `"settled"`).
-    #[wasm_bindgen(js_name = "psbtOpReconcile", unchecked_return_type = "PsbtOperationStatus")]
+    #[wasm_bindgen(
+        js_name = "psbtOpReconcile",
+        unchecked_return_type = "PsbtOperationStatus"
+    )]
     pub fn psbt_op_reconcile(
         &self,
         #[wasm_bindgen(js_name = "operationId")] operation_id: String,
