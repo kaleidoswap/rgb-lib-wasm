@@ -2166,7 +2166,8 @@ impl Wallet {
             let history = self
                 .prefetch_consignment_witnesses(&accepted.consignment, Some(witness_id))
                 .await?;
-            self.save_new_asset_in_memory(accepted.consignment.clone(), &txid, &history)?;
+            self.save_new_asset_in_memory(accepted.consignment.clone(), &txid, &history)
+                .await?;
             self.flush().await?;
         }
         Ok((accepted.consignment, accepted.assignments))
@@ -2234,14 +2235,16 @@ impl Wallet {
         let history = self
             .prefetch_consignment_witnesses(&fetched.consignment, None)
             .await?;
-        let (consignment, assignments) = self.accept_transfer_with_consignment(
-            fetched.consignment,
-            &fetched.txid,
-            fetched.vout,
-            blinding,
-            &expected,
-            &history,
-        )?;
+        let (consignment, assignments) = self
+            .accept_transfer_with_consignment(
+                fetched.consignment,
+                &fetched.txid,
+                fetched.vout,
+                blinding,
+                &expected,
+                &history,
+            )
+            .await?;
         self.flush().await?;
         info!(self.logger, "Accept pinned transfer completed");
         Ok(AcceptedTransfer {
@@ -2252,49 +2255,21 @@ impl Wallet {
     }
 
     /// Validate a transfer whose witness `witness_id` may not be broadcast yet: that witness is
-    /// taken from the consignment, every other one from `history`.
-    fn validate_transfer_offchain(
+    /// taken from the consignment, every other one from `history`. Mint claims (BFA) are resolved
+    /// as for a receive.
+    async fn validate_transfer_offchain(
         &self,
         consignment: &RgbTransfer,
         witness_id: RgbTxid,
-        asset_schema: AssetSchema,
         history: &PreFetchResolver,
     ) -> Result<ValidTransfer, Error> {
-        let resolver = OffchainResolverWasm {
-            witness_id: Some(witness_id),
-            consignment,
-            fallback: history,
-        };
-        let validation_config = ValidationConfig {
-            chain_net: self.chain_net(),
-            ..Default::default()
-        };
-        match consignment.clone().validate(
-            &asset_schema.schema_rules(),
-            &resolver,
-            &validation_config,
-        ) {
-            Ok(valid) => Ok(valid),
-            Err(ValidationError::InvalidConsignment(e)) => {
-                error!(self.logger, "Consignment is invalid: {}", e);
-                Err(Error::InvalidConsignment)
-            }
-            Err(ValidationError::ResolverError(e)) => Err(Error::Network {
-                details: e.to_string(),
-            }),
-            Err(e) => {
-                error!(
-                    self.logger,
-                    "Consignment cannot be validated offchain: {}", e
-                );
-                Err(Error::InvalidConsignment)
-            }
-        }
+        self.validate_transfer_with_history(consignment, witness_id, history)
+            .await
     }
 
     /// Validate `consignment` against `expected` and accept it into the stash, storing the seal of
     /// `vout` of the witness transaction `txid`. `history` resolves the other witnesses.
-    pub(crate) fn accept_transfer_with_consignment(
+    pub(crate) async fn accept_transfer_with_consignment(
         &self,
         consignment: RgbTransfer,
         txid: &str,
@@ -2308,8 +2283,9 @@ impl Wallet {
         self.check_schema_support(&asset_schema)?;
         validate_expected_transfer_intent(&consignment, &asset_schema, expected)?;
 
-        let valid_consignment =
-            self.validate_transfer_offchain(&consignment, witness_id, asset_schema, history)?;
+        let valid_consignment = self
+            .validate_transfer_offchain(&consignment, witness_id, history)
+            .await?;
 
         // an assignment a later transition of the consignment spends is no longer there to receive
         let spent = Self::known_spent_opouts(&consignment);
@@ -2338,7 +2314,7 @@ impl Wallet {
         Ok((consignment, received))
     }
 
-    pub(crate) fn save_new_asset_in_memory(
+    pub(crate) async fn save_new_asset_in_memory(
         &self,
         consignment: RgbTransfer,
         offchain_txid: &str,
@@ -2347,8 +2323,9 @@ impl Wallet {
         let contract_id = consignment.contract_id();
         let witness_id = RgbTxid::from_str(offchain_txid).map_err(|_| Error::InvalidTxid)?;
         let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
-        let valid_transfer =
-            self.validate_transfer_offchain(&consignment, witness_id, asset_schema, history)?;
+        let valid_transfer = self
+            .validate_transfer_offchain(&consignment, witness_id, history)
+            .await?;
         let valid_contract = valid_transfer.clone().into_valid_contract();
         let mut runtime = self.rgb_runtime()?;
         // the stock must already know the contract: the caller accepted the transfer
@@ -3010,7 +2987,7 @@ mod psbt_op_tests {
 
         // another wallet accepts the colored claim as the lock it pays
         let other = test_wallet();
-        unexpected(other.accept_transfer_with_consignment(
+        unexpected(block_on(other.accept_transfer_with_consignment(
             consignment.clone(),
             &row.txid,
             1,
@@ -3021,32 +2998,27 @@ mod psbt_op_tests {
                 Assignment::Fungible(AMOUNT + 1),
             ),
             &history,
-        ));
-        unexpected(other.accept_transfer_with_consignment(
+        )));
+        unexpected(block_on(other.accept_transfer_with_consignment(
             consignment.clone(),
             &row.txid,
             0,
             BLINDING,
             &good,
             &history,
-        ));
-        let (_, assignments) = other
-            .accept_transfer_with_consignment(
-                consignment.clone(),
-                &row.txid,
-                1,
-                BLINDING,
-                &good,
-                &history,
-            )
-            .unwrap();
+        )));
+        let (_, assignments) = block_on(other.accept_transfer_with_consignment(
+            consignment.clone(),
+            &row.txid,
+            1,
+            BLINDING,
+            &good,
+            &history,
+        ))
+        .unwrap();
         assert_eq!(assignments, vec![Assignment::Fungible(AMOUNT)]);
-        other
-            .save_new_asset_in_memory(consignment.clone(), &row.txid, &history)
-            .unwrap();
-        other
-            .save_new_asset_in_memory(consignment, &row.txid, &history)
-            .unwrap();
+        block_on(other.save_new_asset_in_memory(consignment.clone(), &row.txid, &history)).unwrap();
+        block_on(other.save_new_asset_in_memory(consignment, &row.txid, &history)).unwrap();
         assert!(other.database.get_asset(asset_id).unwrap().is_some());
     }
 
@@ -3120,7 +3092,7 @@ mod psbt_op_tests {
 
         // pinned at the claim output, already spent within the consignment: nothing received
         let other = test_wallet();
-        let res = other.accept_transfer_with_consignment(
+        let res = block_on(other.accept_transfer_with_consignment(
             consignment,
             &claim_txid.to_string(),
             1,
@@ -3131,7 +3103,7 @@ mod psbt_op_tests {
                 assignment: Assignment::Fungible(AMOUNT),
             },
             &history,
-        );
+        ));
         assert!(
             matches!(res, Err(Error::UnexpectedTransfer { .. })),
             "{res:?}"
