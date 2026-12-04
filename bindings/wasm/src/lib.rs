@@ -2174,7 +2174,7 @@ impl WasmWallet {
     /// asset if the wallet does not know it. `blinding` is a decimal string, a BigInt or a safe
     /// Number. Returns `{ consignment: <hex>, assignments }`. Rejects with
     /// "Insufficient confirmations: ..." while the witness is too shallow.
-    #[wasm_bindgen(js_name = "acceptHtlcConsignment")]
+    #[wasm_bindgen(js_name = "acceptHtlcConsignment", unchecked_return_type = "AcceptedHtlcLock")]
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_htlc_consignment(
         &self,
@@ -2185,7 +2185,7 @@ impl WasmWallet {
         #[wasm_bindgen(js_name = "witnessRecipientId")] witness_recipient_id: String,
         #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] blinding: JsValue,
         #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
-        expected: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "ExpectedTransfer")] expected: JsValue,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
         let blinding = js_to_amount(blinding, "blinding")?;
@@ -2213,7 +2213,7 @@ impl WasmWallet {
     /// An out-of-band send (a donation `send` whose recipients name no transport endpoint) of
     /// `assetId` committed by `txid`: `{ consignment, txid, recipients: [{ recipientId, vout }] }`,
     /// consignment base64, to hand to the counterparty.
-    #[wasm_bindgen(js_name = "getOutOfBandTransfer")]
+    #[wasm_bindgen(js_name = "getOutOfBandTransfer", unchecked_return_type = "OutOfBandTransfer")]
     pub fn get_out_of_band_transfer(
         &self,
         txid: String,
@@ -2245,14 +2245,16 @@ impl WasmWallet {
     /// `coloringInfo` are final vouts: the PSBT must already carry its OP_RETURN (first next to
     /// a P2TR output). `expiry` is `"default"` (also when omitted), `"never"` or `{ at: <unix> }`.
     /// Returns `{ operationId, coloredPsbt, allocations }`.
-    #[wasm_bindgen(js_name = "psbtOpPrepare")]
+    #[wasm_bindgen(js_name = "psbtOpPrepare", unchecked_return_type = "PsbtOpPrepareResult")]
     pub async fn psbt_op_prepare(
         &self,
         psbt: String,
-        #[wasm_bindgen(js_name = "coloringInfo")] coloring_info: JsValue,
-        #[wasm_bindgen(js_name = "inputOutpoints")] input_outpoints: JsValue,
+        #[wasm_bindgen(js_name = "coloringInfo", unchecked_param_type = "ColoringInfoInput")]
+        coloring_info: JsValue,
+        #[wasm_bindgen(js_name = "inputOutpoints", unchecked_param_type = "Outpoint[]")]
+        input_outpoints: JsValue,
         #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
-        expiry: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "PsbtOpExpiry | null | undefined")] expiry: JsValue,
     ) -> Result<JsValue, JsValue> {
         let mut psbt = Psbt::from_str(&psbt).map_err(|e| arg_err(format!("Invalid PSBT: {e}")))?;
         let coloring_info: JsColoringInfo = from_js(coloring_info, "coloring info")?;
@@ -2329,15 +2331,18 @@ impl WasmWallet {
 
     /// Find a stored operation by its transaction ID. Returns
     /// `{ operationId, coloredPsbt, status, broadcast, txid, allocations }`.
-    #[wasm_bindgen(js_name = "psbtOpByTxid")]
+    #[wasm_bindgen(js_name = "psbtOpByTxid", unchecked_return_type = "PsbtOperation")]
     pub fn psbt_op_by_txid(&self, txid: String) -> Result<JsValue, JsValue> {
         let op = self.inner.borrow().psbt_op_by_txid(&txid).map_err(js_err)?;
         to_js(&op)
     }
 
     /// List the stored operations spending `outpoint` (`{ txid, vout }`), oldest first.
-    #[wasm_bindgen(js_name = "psbtOpsSpending")]
-    pub fn psbt_ops_spending(&self, outpoint: JsValue) -> Result<JsValue, JsValue> {
+    #[wasm_bindgen(js_name = "psbtOpsSpending", unchecked_return_type = "PsbtOperation[]")]
+    pub fn psbt_ops_spending(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Outpoint")] outpoint: JsValue,
+    ) -> Result<JsValue, JsValue> {
         let outpoint = outpoint_from_js(outpoint, "outpoint")?;
         let ops = self
             .inner
@@ -2348,7 +2353,10 @@ impl WasmWallet {
     }
 
     /// Hand an applied operation's consignment for `assetId` to the pending receive it pays.
-    #[wasm_bindgen(js_name = "psbtOpProvideReceiveConsignment")]
+    #[wasm_bindgen(
+        js_name = "psbtOpProvideReceiveConsignment",
+        unchecked_return_type = "RefreshResult"
+    )]
     pub async fn psbt_op_provide_receive_consignment(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
@@ -2366,7 +2374,7 @@ impl WasmWallet {
 
     /// Reconcile an operation with its batch transfer and return its status
     /// (`"prepared"`, `"applied"`, `"failed"` or `"settled"`).
-    #[wasm_bindgen(js_name = "psbtOpReconcile")]
+    #[wasm_bindgen(js_name = "psbtOpReconcile", unchecked_return_type = "PsbtOperationStatus")]
     pub fn psbt_op_reconcile(
         &self,
         #[wasm_bindgen(js_name = "operationId")] operation_id: String,
@@ -2500,7 +2508,8 @@ impl WasmAddress {
 #[wasm_bindgen(js_name = "recipientIdFromScriptBuf")]
 pub fn recipient_id_from_script_buf(
     #[wasm_bindgen(js_name = "scriptHex")] script_hex: &str,
-    #[wasm_bindgen(js_name = "bitcoinNetwork")] bitcoin_network: &str,
+    #[wasm_bindgen(js_name = "bitcoinNetwork", unchecked_param_type = "BitcoinNetwork")]
+    bitcoin_network: &str,
 ) -> Result<String, JsValue> {
     let network = js_to_network(bitcoin_network)?;
     let script = rgb_lib_wasm::bitcoin::ScriptBuf::from_hex(script_hex)
