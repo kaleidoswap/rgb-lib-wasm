@@ -459,11 +459,6 @@ impl RgbStore for MemRgbStore {
         Ok(self.tables.borrow().invalid_ops.clone())
     }
 
-    fn any_op_invalid(&self, opids: &BTreeSet<OpId>) -> Result<bool, Self::Error> {
-        let t = self.tables.borrow();
-        Ok(opids.iter().any(|op| t.invalid_ops.contains(op)))
-    }
-
     fn set_op_validity(&mut self, opid: OpId, valid: bool) -> Result<(), Self::Error> {
         let invalid = &mut self.tables.get_mut().invalid_ops;
         if valid {
