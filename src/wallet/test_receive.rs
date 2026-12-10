@@ -670,27 +670,28 @@ async fn ack_failure_no_duplicate_colorings() {
         }
     );
 
-    // A fail goes on after a fee rejection and keeps nothing of the receive.
+    // A fee rejection of our own broadcast doesn't let a receive be failed before it expires: its
+    // TX may still be broadcast by others (here the sender already did), so the error is returned
+    // and the receive goes on once the broadcast goes through.
     let (mut wallet, online, asset_id, mut rcv, rcv_online, data) =
         witness_receive_of_empty_recipient().await;
     let rid = data.recipient_id;
-    let txid = donate_to(&mut wallet, &online, &asset_id, &mut rcv, &rcv_online, &rid).await;
+    let idx = data.batch_transfer_idx;
+    donate_to(&mut wallet, &online, &asset_id, &mut rcv, &rcv_online, &rid).await;
     reject_broadcasts("min relay fee not met");
     let res = rcv
-        .fail_transfers(
-            rcv_online.clone(),
-            Some(data.batch_transfer_idx),
-            false,
-            false,
-        )
+        .fail_transfers(rcv_online.clone(), Some(idx), false, false)
         .await;
     clear_rpc_hooks();
-    assert_eq!(res, Ok(true));
-    let transfer = transfer_of(&rcv, &rid);
-    assert_eq!(transfer.status, TransferStatus::Failed);
-    assert!(transfer.assignments.is_empty());
-    assert!(rcv.rgb_contract_ids().unwrap().is_empty());
-    assert_only_btc_received(&mut rcv, &txid).await;
+    assert!(matches!(res, Err(Error::MinFeeNotMet { .. })), "{res:?}");
+    assert_ne!(transfer_of(&rcv, &rid).status, TransferStatus::Failed);
+
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert_eq!(res[&idx].failure, None);
+    assert_ne!(transfer_of(&rcv, &rid).status, TransferStatus::Failed);
 }
 
 // A sender with an asset and a recipient that has a witness receive and no colorable UTXO.
