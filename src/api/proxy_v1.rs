@@ -831,7 +831,10 @@ mod tests {
 
         let res = parse(r#","signatures":{"tid":"00"}"#);
         assert_eq!(res.acks.get("tid"), Some(&true));
-        assert_eq!(res.signatures.unwrap().get("tid"), Some(&Some("00".to_string())));
+        assert_eq!(
+            res.signatures.unwrap().get("tid"),
+            Some(&Some("00".to_string()))
+        );
 
         let res = parse(r#","signatures":{}"#);
         assert_eq!(res.signatures.unwrap().get("tid"), None);

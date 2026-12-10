@@ -18927,7 +18927,8 @@ pub(crate) mod send_end_tests {
         let hash = hex::encode(sha256_digest(&tx_bytes));
         let pk = hex::encode(recipient_pubkey());
         let (sym_key, hash_raw) = Wallet::shared_key_and_hash(&OPERATION_SEED, &pk, &hash).unwrap();
-        let enc = general_purpose::STANDARD.encode(encrypt_blob(&tx_bytes, &sym_key, &hash_raw).unwrap());
+        let enc =
+            general_purpose::STANDARD.encode(encrypt_blob(&tx_bytes, &sym_key, &hash_raw).unwrap());
 
         crate::utils::FAULT.with(|f| f.set(Some("broadcast")));
         let res = block_on(wallet.broadcast_received_tx(
@@ -18940,7 +18941,9 @@ pub(crate) mod send_end_tests {
         ));
         assert_eq!(res, Ok(()));
         assert_eq!(
-            wallet.received_signed_txs.get(&wallet.get_receive_dir(&transfer)),
+            wallet
+                .received_signed_txs
+                .get(&wallet.get_receive_dir(&transfer)),
             Some(&tx_bytes)
         );
 
