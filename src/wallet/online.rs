@@ -885,9 +885,16 @@ fn broadcast_deadline(
 /// it dropped its data): the ACKs cannot be retrieved anymore, so the caller falls back to
 /// checking whether the TX was broadcast. That case returns `Ok(())`. Any other proxy response
 /// cannot be unambiguously interpreted safely and is surfaced as an error.
+///
+/// An invalid content signature is not a valid answer to `ack.get`, which carries no content, so
+/// it's surfaced as a generic proxy error: [`Error::InvalidContentSignature`] is only returned for
+/// a batch settled as untrusted (see `settle_untrusted_batch`), which is what denying its fail
+/// relies upon.
 fn check_get_ack_error(err: JsonRpcError) -> Result<(), Error> {
+    let details = err.details();
     match map_proxy_error(err) {
         Error::OperationNotFound => Ok(()),
+        Error::InvalidContentSignature => Err(Error::Proxy { details }),
         e => Err(e),
     }
 }
@@ -7532,9 +7539,7 @@ impl Wallet {
                         })?;
                 debug!(self.logger, "Transfer ID: {transfer_id}");
                 // a transfer absent from the response has not been responded to yet
-                let ack = ack_data.acks.get(&transfer_id).copied();
-                let sig = ack_data.signatures.get(&transfer_id).cloned();
-                let (Some(ack), Some(sig_hex)) = (ack, sig) else {
+                let Some(ack) = ack_data.acks.get(&transfer_id).copied() else {
                     continue;
                 };
 
@@ -7554,9 +7559,16 @@ impl Wallet {
                             details: s!("missing consignment hash"),
                         })?;
                 let digest = Self::ack_digest(&transfer_id, ack, &consignment_hash);
-                let sig_bytes =
-                    hex::decode(&sig_hex).map_err(|_| Error::InvalidContentSignature)?;
-                if !verify_ed25519(&vk, &digest, &sig_bytes) {
+                // an ACK/NACK must come with the recipient's signature: a missing or malformed one
+                // is handled like one that doesn't verify
+                let sig_bytes = ack_data
+                    .signatures
+                    .as_ref()
+                    .and_then(|signatures| signatures.get(&transfer_id))
+                    .and_then(|sig_hex| sig_hex.as_deref())
+                    .and_then(|sig_hex| hex::decode(sig_hex).ok())
+                    .filter(|sig_bytes| verify_ed25519(&vk, &digest, sig_bytes));
+                let Some(sig_bytes) = sig_bytes else {
                     // the proxy served an ACK the recipient never signed, so it is corrupt or
                     // forging ACKs and nothing it says can be trusted. The batch cannot be failed
                     // right away either, as the proxy may have released the TX, so it is settled
@@ -7569,7 +7581,7 @@ impl Wallet {
                         )
                         .await
                         .map(Some);
-                }
+                };
 
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
                 updated_transfer.ack = ActiveValue::Set(Some(ack));
@@ -16212,6 +16224,11 @@ pub(crate) mod send_end_tests {
             check_get_ack_error(proxy_error(-500)).unwrap_err(),
             Error::Proxy { .. }
         ));
+        // not a valid answer to ack.get: not to be mistaken for a batch settled as untrusted
+        assert!(matches!(
+            check_get_ack_error(proxy_error(-503)).unwrap_err(),
+            Error::Proxy { .. }
+        ));
     }
 
     #[test]
@@ -17429,6 +17446,53 @@ pub(crate) mod send_end_tests {
                 .any(|bt| bt.txid.as_deref() == Some(unsigned_txid.as_str()))
         );
         assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
+    }
+
+    // an ACK served with a missing or malformed signature is handled like one that doesn't verify,
+    // instead of being skipped (left waiting forever) or failing the whole refresh
+    #[test]
+    fn missing_or_malformed_ack_signature_is_untrusted() {
+        for signatures in [
+            r#","signatures":{}"#,
+            r#","signatures":{"transfer":null}"#,
+            r#","signatures":{"transfer":"zz"}"#,
+            r#","signatures":null"#,
+            "",
+        ] {
+            let (psbt, txid) = dummy_psbt();
+            let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+            let mut server = mockito::Server::new();
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"acks":{{"transfer":true}}{signatures}}}}}"#
+            );
+            let _ack = rpc_mock(&mut server, "ack.get", &body);
+            let now = now().unix_timestamp();
+            let idx = seed_outgoing(
+                &wallet,
+                &txid,
+                TransferStatus::WaitingCounterparty,
+                Some(now + 1000),
+                None,
+                &server.url(),
+                None,
+            );
+            wallet.transfer_artifacts.insert(
+                txid,
+                TransferArtifacts {
+                    signed_tx: Some(raw_tx(&psbt)),
+                    ..artifacts(BTreeMap::new())
+                },
+            );
+
+            let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
+            assert!(
+                matches!(res[&idx].failure, Some(Error::InvalidContentSignature)),
+                "{signatures}: {res:?}"
+            );
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+            let res = block_on(wallet.fail_transfers(online.clone(), Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer), "{signatures}");
+        }
     }
 
     #[test]
