@@ -5020,6 +5020,11 @@ impl Wallet {
 
     /// Decrypt the released signed TX, verify it, save it so it can be broadcast again until the
     /// broadcast deadline and broadcast it.
+    ///
+    /// With a broadcast deadline, a failed broadcast doesn't fail the refresh: the ACK released the
+    /// TX, which the sender may still broadcast, and the TX is broadcast again until the deadline,
+    /// failing the transfer if it isn't confirmed by then. Without one, the error is returned and
+    /// the transfer can only be failed once expired.
     async fn broadcast_received_tx(
         &mut self,
         transfer: &DbTransfer,
@@ -5027,6 +5032,7 @@ impl Wallet {
         signed_tx_hash: &str,
         sender_pubkey_hex: &str,
         recipient_seed: &[u8],
+        has_broadcast_deadline: bool,
     ) -> Result<(), Error> {
         let enc = general_purpose::STANDARD
             .decode(signed_tx_b64)
@@ -5044,8 +5050,17 @@ impl Wallet {
             })?;
         self.received_signed_txs
             .insert(self.get_receive_dir(transfer), tx_bytes);
-        self._broadcast_tx(tx).await?;
-        Ok(())
+        match self._broadcast_tx(tx).await {
+            Ok(_) => Ok(()),
+            Err(e) if has_broadcast_deadline => {
+                warn!(
+                    self.logger,
+                    "Failed to broadcast the released TX, will retry until the broadcast deadline: {e}"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Broadcast again the signed TX released to a recipient, if saved, e.g. after it was evicted
@@ -5443,12 +5458,12 @@ impl Wallet {
 
         // the shared deadline for broadcasting the TX, after which (plus a confirmation margin)
         // the transfer is failed if the TX is not confirmed
+        let mut has_broadcast_deadline = false;
         if let Some(grace) = retention_grace {
-            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(broadcast_deadline(
-                res.expires_at.as_deref(),
-                grace,
-                batch_transfer.expiration,
-            ));
+            let deadline =
+                broadcast_deadline(res.expires_at.as_deref(), grace, batch_transfer.expiration);
+            has_broadcast_deadline = deadline.is_some();
+            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(deadline);
         }
 
         match (res.signed_tx, res.signed_tx_hash, res.sender_pk) {
@@ -5460,6 +5475,7 @@ impl Wallet {
                     &signed_tx_hash,
                     &sender_pubkey,
                     recipient_seed,
+                    has_broadcast_deadline,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -8136,6 +8152,7 @@ impl Wallet {
                     &signed_tx_hash,
                     &sender_pubkey,
                     &recipient_seed,
+                    batch_transfer.broadcast_deadline.is_some() || deadline_changed,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -8456,11 +8473,13 @@ impl Wallet {
             ._refresh_transfer_async(batch_transfer, db_data, &[], true)
             .await;
         let updated_batch_transfer = match refreshed {
-            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ }) => {
-                // an outgoing transfer keeps the ACKs the refresh stored
-                if incoming {
-                    self._rollback_transfer(savepoint);
-                }
+            // our own broadcast of an outgoing TX was refused for its fee (the transfer keeps the
+            // ACKs the refresh stored). An incoming TX may still be broadcast by others (released
+            // by the sender proxy, or carried by a donation's consignment): it's handled below,
+            // failing the transfer only once expired
+            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ })
+                if !incoming =>
+            {
                 Ok(None)
             }
             // the sender proxy lost the operation or serves an invalid ACK signature: the
@@ -18802,10 +18821,76 @@ pub(crate) mod send_end_tests {
             &"00".repeat(32),
             &pk_hex,
             &[1; 32],
+            false,
         ));
 
         assert!(
             matches!(&res, Err(Error::Internal { details }) if details.starts_with("Base64 decode error")),
+            "{res:?}"
+        );
+    }
+
+    // A released TX whose broadcast fails is kept when it has a broadcast deadline (it's broadcast
+    // again until then), while without one the error is returned.
+    #[test]
+    fn broadcast_received_tx_keeps_a_failed_broadcast_with_a_deadline() {
+        let (mut wallet, _) = setup();
+        let script = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let idx = seed_witness_receive(
+            &wallet,
+            &"45".repeat(32),
+            TransferStatus::WaitingCounterparty,
+            Some(0),
+            &script,
+        );
+        let transfer = batch_transfer_row(&wallet, idx);
+        let tx = BdkTransaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([3; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: BdkAmount::from_sat(1000),
+                script_pubkey: script,
+            }],
+        };
+        let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(&tx);
+        let hash = hex::encode(sha256_digest(&tx_bytes));
+        let pk = hex::encode(recipient_pubkey());
+        let (sym_key, hash_raw) = Wallet::shared_key_and_hash(&OPERATION_SEED, &pk, &hash).unwrap();
+        let enc = general_purpose::STANDARD.encode(encrypt_blob(&tx_bytes, &sym_key, &hash_raw).unwrap());
+
+        crate::utils::FAULT.with(|f| f.set(Some("broadcast")));
+        let res = block_on(wallet.broadcast_received_tx(
+            &transfer,
+            &enc,
+            &hash,
+            &pk,
+            &OPERATION_SEED,
+            true,
+        ));
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            wallet.received_signed_txs.get(&wallet.get_receive_dir(&transfer)),
+            Some(&tx_bytes)
+        );
+
+        crate::utils::FAULT.with(|f| f.set(Some("broadcast")));
+        let res = block_on(wallet.broadcast_received_tx(
+            &transfer,
+            &enc,
+            &hash,
+            &pk,
+            &OPERATION_SEED,
+            false,
+        ));
+        assert!(
+            matches!(&res, Err(Error::Internal { details }) if details == "fault injected in broadcast"),
             "{res:?}"
         );
     }
