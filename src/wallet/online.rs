@@ -5776,6 +5776,48 @@ impl Wallet {
         Ok((pending.finalize(), chain_resolver))
     }
 
+    /// Validate a transfer whose witness `witness_id` is taken from the consignment and every
+    /// other witness from `history`, resolving the claims of its mints (BFA) as a receive does.
+    pub(crate) async fn validate_transfer_with_history(
+        &self,
+        consignment: &RgbTransfer,
+        witness_id: RgbTxid,
+        history: &PreFetchResolver,
+    ) -> Result<ValidConsignment<true>, Error> {
+        let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            build_ops_dag: asset_schema.supports_reject_list(),
+            ..Default::default()
+        };
+        let mut pending = consignment
+            .clone()
+            .validate_deterministic(&asset_schema.schema_rules(), &validation_config)
+            .map_err(Self::validation_error)?;
+        let claims = pending_claims(&mut pending, asset_schema)?;
+        match self._resolve_claims(&mut pending, claims.as_ref()).await? {
+            ClaimsResolution::NoClaims => {}
+            ClaimsResolution::Resolved { unconfirmed, .. } => {
+                if let Some(opid) = unconfirmed.first() {
+                    return Err(Error::MintLockNotFound {
+                        opid: opid.to_string(),
+                    });
+                }
+            }
+            ClaimsResolution::Retry(e) => return Err(e),
+        }
+        let resolver = OffchainResolverWasm {
+            witness_id: Some(witness_id),
+            consignment,
+            fallback: history,
+        };
+        pending
+            .pending()
+            .resolve_all(&resolver)
+            .map_err(Self::validation_error)?;
+        Ok(pending.finalize())
+    }
+
     /// The validated copy of a received consignment. Validate again when it is gone.
     async fn _received_valid_transfer(
         &self,
