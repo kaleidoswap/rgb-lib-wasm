@@ -304,6 +304,8 @@ impl super::Wallet {
         ks3_assets::upgrade_assets(&mut value, &stock)?;
         ks3_state::upgrade_state(&mut value)?;
         super::idb_store::upgrade_legacy_reservations(&mut value);
+        super::idb_store::upgrade_fork_tokens(&mut value);
+        super::idb_store::upgrade_fork_fields(&mut value);
         let payload: WalletBackupPayload =
             serde_json::from_value(value).map_err(|_| Error::InvalidBackup)?;
         let bdk = payload.bdk_changeset.as_ref().ok_or(Error::InvalidBackup)?;
@@ -1398,7 +1400,12 @@ mod tests {
         let mut data: serde_json::Value =
             serde_json::from_slice(&wallet.serialize_backup_payload().unwrap()).unwrap();
         let fields = data.as_object_mut().unwrap();
-        for key in ["manifest", "media", "pending_mint_locks"] {
+        for key in [
+            "manifest",
+            "media",
+            "pending_mint_locks",
+            "received_unsafe_txids",
+        ] {
             fields.remove(key);
         }
         fields.insert("reuse_address_index".into(), serde_json::json!({}));
@@ -1411,6 +1418,9 @@ mod tests {
             "presigned_reserved",
             "presigned_receives",
             "tokens",
+            "next_token_idx",
+            "token_medias",
+            "next_token_media_idx",
         ] {
             db.remove(key);
         }
