@@ -247,17 +247,137 @@ struct SnapshotVersion {
     manifest: ManifestVersion,
 }
 
-/// Upgrade, in place, a snapshot written by the fork before it was rebased on upstream dev
-/// (`@kaleidoswap/rgb-lib-wasm` up to 1.0.0-ks.9), whose manifest has no version. Leave any
-/// other snapshot unchanged, and return whether it was upgraded.
+/// Upgrade, in place, a snapshot written by an older fork release: one with no manifest version
+/// (up to 1.0.0-ks.9, see [`upgrade_unversioned_snapshot`]) and one with fork-shaped UDA tokens
+/// (up to 1.0.0-ks.16, see [`upgrade_fork_tokens`]). Return whether it was upgraded.
 ///
-/// The manifest gets the current version, and its `reuse_addresses` becomes
+/// For an unversioned snapshot, the manifest gets the current version, and its `reuse_addresses` becomes
 /// `address_reuse_vanilla`. The DB gets the `reserved_txos` table the fork computed on the fly:
 /// the inputs of each begun vanilla operation (an `Initiated` wallet transaction) are reserved
 /// for it, and the inputs of each outgoing transfer not broadcast yet for its batch transfer. A
 /// colored operation begun but not ended has no batch transfer, so its inputs are not reserved:
 /// ending it still works, as it checks its inputs.
 pub(crate) fn upgrade_legacy_snapshot(json: &mut serde_json::Value) -> bool {
+    let tokens = upgrade_fork_tokens(json);
+    let fields = upgrade_fork_fields(json);
+    upgrade_unversioned_snapshot(json) || tokens || fields
+}
+
+/// Upgrade, in place, the fields a snapshot written by the fork up to 1.0.0-ks.16 has in another
+/// shape: the unsafe TXIDs of a received consignment move from its proxy data to
+/// `received_unsafe_txids`, and a transfer artifact gets `send_cancelled`. Return whether
+/// anything was upgraded.
+pub(crate) fn upgrade_fork_fields(json: &mut serde_json::Value) -> bool {
+    use serde_json::{Map, Value};
+
+    let Some(fields) = json.as_object_mut() else {
+        return false;
+    };
+    if fields.contains_key("received_unsafe_txids") || !fields.contains_key("db") {
+        return false;
+    }
+    let mut unsafe_txids = Map::new();
+    if let Some(metas) = fields
+        .get_mut("received_consignment_meta")
+        .and_then(Value::as_object_mut)
+    {
+        for (receive_dir, meta) in metas.iter_mut() {
+            if let Some(txids) = meta.as_object_mut().and_then(|m| m.remove("unsafe_txids"))
+                && txids.as_array().is_some_and(|t| !t.is_empty())
+            {
+                unsafe_txids.insert(receive_dir.clone(), txids);
+            }
+        }
+    }
+    fields.insert("received_unsafe_txids".into(), Value::Object(unsafe_txids));
+    if let Some(artifacts) = fields
+        .get_mut("transfer_artifacts")
+        .and_then(Value::as_object_mut)
+    {
+        for artifact in artifacts.values_mut().filter_map(Value::as_object_mut) {
+            artifact
+                .entry("send_cancelled")
+                .or_insert(Value::Bool(false));
+        }
+    }
+    true
+}
+
+/// Upgrade, in place, the UDA tokens of a snapshot written by the fork up to 1.0.0-ks.16, which
+/// kept a token by asset ID with its media and attachments inline. Upstream keys a token by the
+/// row of its asset and keeps its media in the `token_medias` table. Return whether any token was
+/// upgraded.
+///
+/// A token whose asset is not in the DB is dropped: it could not be listed anyway. A snapshot
+/// with no token gets the empty upstream tables.
+pub(crate) fn upgrade_fork_tokens(json: &mut serde_json::Value) -> bool {
+    use serde_json::{Value, json};
+
+    let Some(db) = json.get_mut("db").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    // older payloads may have no token table at all
+    let tokens = db
+        .get("tokens")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // the fork had no token media table, also when it held no token
+    if !tokens.iter().any(|t| t.get("asset_id").is_some()) && db.contains_key("next_token_idx") {
+        return false;
+    }
+    let asset_idxs: std::collections::HashMap<String, i64> = db
+        .get("assets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some((a["id"].as_str()?.to_string(), a["idx"].as_i64()?)))
+        .collect();
+    let mut new_tokens = vec![];
+    let mut token_medias = vec![];
+    for token in &tokens {
+        let Some(asset_idx) = token["asset_id"].as_str().and_then(|id| asset_idxs.get(id)) else {
+            continue;
+        };
+        let token_idx = new_tokens.len() as i64 + 1;
+        new_tokens.push(json!({
+            "idx": token_idx,
+            "asset_idx": asset_idx,
+            "index": token["index"],
+            "ticker": token["ticker"],
+            "name": token["name"],
+            "details": token["details"],
+            "embedded_media": token["embedded_media"],
+            "reserves": token["reserves"],
+        }));
+        let mut add_media = |media_idx: &Value, attachment_id: Value| {
+            if let Some(media_idx) = media_idx.as_i64() {
+                token_medias.push(json!({
+                    "idx": token_medias.len() as i64 + 1,
+                    "token_idx": token_idx,
+                    "media_idx": media_idx,
+                    "attachment_id": attachment_id,
+                }));
+            }
+        };
+        add_media(&token["media_idx"], Value::Null);
+        for (id, media_idx) in token["attachments"].as_object().into_iter().flatten() {
+            if let Ok(id) = id.parse::<u8>() {
+                add_media(media_idx, json!(id));
+            }
+        }
+    }
+    db.insert("next_token_idx".into(), json!(new_tokens.len() + 1));
+    db.insert("next_token_media_idx".into(), json!(token_medias.len() + 1));
+    db.insert("tokens".into(), Value::Array(new_tokens));
+    db.insert("token_medias".into(), Value::Array(token_medias));
+    true
+}
+
+/// Upgrade, in place, a snapshot written by the fork before it was rebased on upstream dev
+/// (`@kaleidoswap/rgb-lib-wasm` up to 1.0.0-ks.9), whose manifest has no version. Leave any
+/// other snapshot unchanged, and return whether it was upgraded.
+fn upgrade_unversioned_snapshot(json: &mut serde_json::Value) -> bool {
     use serde_json::{Value, json};
 
     let Some(manifest) = json.get_mut("manifest").and_then(Value::as_object_mut) else {
@@ -591,6 +711,54 @@ mod legacy_snapshot_tests {
         );
         crate::block_on(wallet.abort_pending_vanilla_tx(pending[0].txid.clone())).unwrap();
         assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
+    }
+
+    /// A wallet saved by 1.0.0-ks.16 (NIA, UDA with a media and two attachments, CFA with a
+    /// media issued), with what it held then. Its tokens have the fork's shape.
+    const KS16: &str = include_str!("../../tests/fixtures/ks16_wallet.json");
+
+    #[test]
+    fn a_ks16_snapshot_does_not_decode_unless_upgraded() {
+        let fixture: Value = serde_json::from_str(KS16).unwrap();
+        assert!(decode_snapshot(&fixture["snapshot"].to_string()).is_err());
+    }
+
+    #[test]
+    fn a_ks16_wallet_opens_with_its_tokens_and_media() {
+        let fixture: Value = serde_json::from_str(KS16).unwrap();
+        let wallet = open(&fixture);
+        let assets = serde_json::to_value(wallet.list_assets(vec![]).unwrap()).unwrap();
+        for schema in ["nia", "uda", "cfa"] {
+            assert_eq!(assets[schema], fixture["assets"][schema], "{schema} assets");
+        }
+        for (asset_id, before) in fixture["metadata"].as_object().unwrap() {
+            let metadata =
+                serde_json::to_value(wallet.get_asset_metadata(asset_id.clone()).unwrap()).unwrap();
+            assert_eq!(&metadata, before, "metadata of {asset_id}");
+        }
+    }
+
+    #[test]
+    fn a_ks16_snapshot_upgrades_once() {
+        let fixture: Value = serde_json::from_str(KS16).unwrap();
+        let mut json = fixture["snapshot"].clone();
+        assert!(upgrade_legacy_snapshot(&mut json));
+        assert_eq!(json["db"]["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(json["db"]["token_medias"].as_array().unwrap().len(), 3);
+        let once = json.clone();
+        assert!(!upgrade_legacy_snapshot(&mut json));
+        assert_eq!(json, once);
+    }
+
+    #[test]
+    fn a_ks16_snapshot_with_no_token_gets_the_token_tables() {
+        let fixture: Value = serde_json::from_str(KS16).unwrap();
+        let mut json = fixture["snapshot"].clone();
+        let db = json["db"].as_object_mut().unwrap();
+        db.insert("tokens".into(), serde_json::json!([]));
+        assert!(upgrade_legacy_snapshot(&mut json));
+        assert_eq!(json["db"]["next_token_idx"], 1);
+        assert!(decode_snapshot(&json.to_string()).is_ok());
     }
 
     #[test]

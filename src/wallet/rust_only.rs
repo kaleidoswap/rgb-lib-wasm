@@ -1068,7 +1068,7 @@ impl Wallet {
     /// 1.0.0-ks.16 and older kept it in a table of their own, still read.
     pub fn get_out_of_band_consignment(&self, txid: &str, asset_id: &str) -> Result<String, Error> {
         self.get_send_consignment(asset_id, txid)
-            .map(|bytes| general_purpose::STANDARD.encode(bytes))
+            .map(|bytes| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
             .or_else(|| self.database.get_out_of_band_consignment(txid, asset_id))
             .ok_or_else(|| Error::UnknownTransfer {
                 txid: txid.to_string(),
@@ -1098,7 +1098,7 @@ impl Wallet {
         };
         let consignment = self
             .get_send_consignment(asset_id, txid)
-            .map(|bytes| general_purpose::STANDARD.encode(bytes))
+            .map(|bytes| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes))
             .ok_or_else(unknown)?;
         let tx = Txid::from_str(txid)
             .ok()
