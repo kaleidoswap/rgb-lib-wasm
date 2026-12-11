@@ -2883,7 +2883,8 @@ export interface PresignedBuy {
 /** What acceptPresignedReceive did. */
 export interface PresignedReceive {
     batchTransferIdx: number;
-    /** "WaitingConfirmations" or "WaitingSafeHeight" when accepted, "Failed" when refused */
+    /** "WaitingConfirmations" when accepted, "WaitingSafeHeight" while the history bought is not
+     *  at the safe height (not broadcast: accept again later), "Failed" when refused */
     status: string;
     txid: string;
     broadcast: boolean;
@@ -3168,7 +3169,7 @@ impl WasmWallet {
 
     /// End buying a pre-signed listing: check the signed PSBT against the listing, re-bind the
     /// consignment to its TX and accept it like `acceptPresignedReceive` (validated, saved, then
-    /// broadcast with `broadcast`).
+    /// broadcast with `broadcast` once the history bought is at the safe height).
     #[wasm_bindgen(
         js_name = "presignedBuyEnd",
         unchecked_return_type = "PresignedReceive"
@@ -3200,7 +3201,9 @@ impl WasmWallet {
 
     /// Accept the consignment of a pre-signed purchase (the listing's, re-bound to the signed
     /// final TX) for the witness receive `recipientId` (for the asset and amount bought): it is
-    /// validated now; a valid one is saved and, with `broadcast`, the TX is broadcast.
+    /// validated now; a valid one is saved and, with `broadcast`, the TX is broadcast. While the
+    /// history bought is not at the safe height the receive is `WaitingSafeHeight` and the TX is
+    /// not broadcast: call again with the same consignment later.
     #[wasm_bindgen(
         js_name = "acceptPresignedReceive",
         unchecked_return_type = "PresignedReceive"
