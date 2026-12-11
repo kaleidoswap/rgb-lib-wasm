@@ -403,6 +403,18 @@ await restoreBackup(bytes, 'my-password', dataDir);
 const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 ```
 
+For a `.rgb` file from `ks.3.1` (browser extension `0.5.0-beta.1`), first
+open the original wallet on the network where it received its assets. That
+file predates the wallet manifest. The importer checks both Bitcoin
+descriptors and the network before replacing the open wallet's state.
+
+```javascript
+await wallet.restoreBackupInto(bytes, backupPassword);
+```
+
+If the importer reports that a transfer still requires processing in the old
+wallet, finish that transfer in the original version and export a fresh backup.
+
 ### VSS cloud backup
 
 [VSS](https://github.com/lightningdevkit/vss-server) (Versioned Storage Service) provides cloud backup with optimistic locking.
