@@ -1392,19 +1392,34 @@ async fn uda_cfa_issue_errors_js() {
             None,
             JsValue::from(0),
             js("[666]"),
-            Some(bytes(&[])),
+            bytes(&[]).into(),
         )
         .unwrap_err();
     assert_eq!(code(&e), "EmptyFile");
     assert_eq!(prop(&e, "filePath").as_string().as_deref(), Some("media"));
+    // the fork's { bytes, mime } media is read as its bytes
+    let media = js_sys::Object::new();
+    js_sys::Reflect::set(&media, &"bytes".into(), &bytes(&[])).unwrap();
+    js_sys::Reflect::set(&media, &"mime".into(), &"image/png".into()).unwrap();
+    let e = wallet
+        .issue_asset_cfa("Coll", None, JsValue::from(0), js("[666]"), media.into())
+        .unwrap_err();
+    assert_eq!(code(&e), "EmptyFile");
+    let e = wallet
+        .issue_asset_cfa("Coll", None, JsValue::from(0), js("[666]"), js("{}"))
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
     let e = wallet
         .issue_asset_uda(
             "UDA",
             "Unique",
             None,
             JsValue::from(0),
-            None,
-            vec![bytes(TXT); 21],
+            JsValue::NULL,
+            (0..21)
+                .map(|_| JsValue::from(bytes(TXT)))
+                .collect::<js_sys::Array>()
+                .into(),
         )
         .unwrap_err();
     assert_eq!(code(&e), "InvalidAttachments");

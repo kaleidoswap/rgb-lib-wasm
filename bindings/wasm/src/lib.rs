@@ -441,6 +441,30 @@ pub struct WasmWallet {
     inner: RefCell<Wallet>,
 }
 
+/// The bytes of a media argument: a `Uint8Array`, or the fork's `{ bytes, mime }` (`MediaInput`),
+/// whose `mime` is ignored as the wallet reads the MIME type from the bytes.
+fn media_bytes(value: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
+    let bytes = if value.is_instance_of::<js_sys::Uint8Array>() {
+        value.clone()
+    } else {
+        js_sys::Reflect::get(value, &"bytes".into())?
+    };
+    if !bytes.is_instance_of::<js_sys::Uint8Array>() {
+        return Err(arg_err(format!(
+            "Invalid {what}: expected a Uint8Array or {{ bytes: Uint8Array, mime }}"
+        )));
+    }
+    Ok(js_sys::Uint8Array::from(bytes).to_vec())
+}
+
+/// [`media_bytes`] of an optional media: `null` or `undefined` is none.
+fn opt_media_bytes(value: &JsValue, what: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    media_bytes(value, what).map(Some)
+}
+
 #[wasm_bindgen(js_class = "Wallet")]
 impl WasmWallet {
     /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
@@ -542,7 +566,8 @@ impl WasmWallet {
 
     /// Issue a new CFA (Collectible Fungible Asset).
     ///
-    /// `amounts` is a JS array of u64 values. `media` holds the bytes of the asset media.
+    /// `amounts` is a JS array of u64 values. `media` holds the bytes of the asset media, as a
+    /// `Uint8Array` or, as the fork took them, `{ bytes, mime }`.
     #[wasm_bindgen(js_name = "issueAssetCfa", unchecked_return_type = "AssetCFA")]
     pub fn issue_asset_cfa(
         &self,
@@ -550,27 +575,23 @@ impl WasmWallet {
         details: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
-        media: Option<js_sys::Uint8Array>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | MediaInput | null")] media: JsValue,
     ) -> Result<JsValue, JsValue> {
         let precision: u8 = from_js(precision, "precision")?;
         let amounts: Vec<u64> = from_js(amounts, "amounts array")?;
+        let media = opt_media_bytes(&media, "media")?;
         let asset = self
             .inner
             .borrow()
-            .issue_asset_cfa(
-                name.to_string(),
-                details,
-                precision,
-                amounts,
-                media.map(|m| m.to_vec()),
-            )
+            .issue_asset_cfa(name.to_string(), details, precision, amounts, media)
             .map_err(js_err)?;
         to_js(&asset)
     }
 
     /// Issue a new UDA (Unique Digital Asset).
     ///
-    /// `media` holds the bytes of the token media. `attachments` holds at most 20 more media.
+    /// `media` holds the bytes of the token media. `attachments` holds at most 20 more media. Each
+    /// is a `Uint8Array` or, as the fork took them, `{ bytes, mime }`.
     #[wasm_bindgen(js_name = "issueAssetUda", unchecked_return_type = "AssetUDA")]
     pub fn issue_asset_uda(
         &self,
@@ -578,10 +599,20 @@ impl WasmWallet {
         name: &str,
         details: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
-        media: Option<js_sys::Uint8Array>,
-        attachments: Vec<js_sys::Uint8Array>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | MediaInput | null")] media: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "(Uint8Array | MediaInput)[]")] attachments: JsValue,
     ) -> Result<JsValue, JsValue> {
         let precision: u8 = from_js(precision, "precision")?;
+        let media = opt_media_bytes(&media, "media")?;
+        if !js_sys::Array::is_array(&attachments) {
+            return Err(arg_err(
+                "Invalid attachments: expected an array".to_string(),
+            ));
+        }
+        let attachments = js_sys::Array::from(&attachments)
+            .iter()
+            .map(|a| media_bytes(&a, "an attachment"))
+            .collect::<Result<Vec<_>, JsValue>>()?;
         let asset = self
             .inner
             .borrow()
@@ -590,11 +621,21 @@ impl WasmWallet {
                 name.to_string(),
                 details,
                 precision,
-                media.map(|m| m.to_vec()),
-                attachments.iter().map(|a| a.to_vec()).collect(),
+                media,
+                attachments,
             )
             .map_err(js_err)?;
         to_js(&asset)
+    }
+
+    /// Return the bytes of the media with the given hex digest, or `null` if the wallet does not
+    /// have them (fork extra: the browser has no media files to read).
+    #[wasm_bindgen(js_name = "getMedia", unchecked_return_type = "Uint8Array | null")]
+    pub fn get_media(&self, digest: &str) -> JsValue {
+        match self.inner.borrow().get_media(digest) {
+            Some(bytes) => js_sys::Uint8Array::from(&bytes[..]).into(),
+            None => JsValue::NULL,
+        }
     }
 
     /// Issue a new IFA (Inflatable Fungible Asset).

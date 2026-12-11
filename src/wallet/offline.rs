@@ -4068,6 +4068,14 @@ impl Wallet {
         Ok(received_mints)
     }
 
+    /// Return the bytes of the media with the given hex `digest`, if the wallet has them.
+    pub fn get_media(&self, digest: &str) -> Option<Vec<u8>> {
+        self.media
+            .borrow()
+            .get(&digest.to_ascii_lowercase())
+            .cloned()
+    }
+
     /// Return the consignment of the transfer with this `idx` from
     /// [`list_transfers`](Wallet::list_transfers). In JS it is `Uint8Array | null`.
     ///
