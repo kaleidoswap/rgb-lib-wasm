@@ -9,6 +9,7 @@ pub(crate) mod memory_store;
 pub(crate) mod offline;
 #[cfg(feature = "esplora")]
 pub(crate) mod online;
+pub mod presigned;
 pub mod rust_only;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod test_address_reuse;
