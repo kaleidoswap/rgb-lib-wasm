@@ -45,8 +45,9 @@ pub struct PresignedBuy {
 pub struct PresignedReceive {
     /// The batch transfer of the receive
     pub batch_transfer_idx: i32,
-    /// Its status: `WaitingConfirmations` (or `WaitingSafeHeight`) once the consignment is
-    /// accepted, `Failed` when it was refused
+    /// Its status: `WaitingConfirmations` once the consignment is accepted, `WaitingSafeHeight`
+    /// while its history is not at the safe height yet (the TX is not broadcast), `Failed` when
+    /// it was refused
     pub status: TransferStatus,
     /// TXID of the purchase TX
     pub txid: String,
@@ -548,8 +549,17 @@ impl Wallet {
     /// [`Wallet::set_presigned_receives`]) and the consignment is validated now, as a received
     /// consignment is: the history, that it pays the receive's script exactly the requested amount.
     /// A valid one moves the receive to `WaitingConfirmations` and the wallet is saved; then, with
-    /// `broadcast`, the TX is broadcast. An invalid one fails the receive. Calling again for an
-    /// accepted receive with the same consignment only broadcasts again.
+    /// `broadcast`, the TX is broadcast. An invalid one fails the receive.
+    ///
+    /// A valid consignment whose history is not at the safe height yet leaves the receive in
+    /// `WaitingSafeHeight` and the TX, which pays the seller, is not broadcast: a reorg of that
+    /// history could void the asset bought. Call again with the same consignment (or refresh) once
+    /// the history is deep enough: the receive moves to `WaitingConfirmations` and, with
+    /// `broadcast`, the TX goes out. Calling again for an accepted receive with the same
+    /// consignment only broadcasts again.
+    ///
+    /// Once the receive is in `WaitingConfirmations`, the coins [`Wallet::presigned_buy_begin`]
+    /// reserved for the TX are released: the TX spends them.
     pub async fn accept_presigned_receive(
         &mut self,
         online: Online,
@@ -564,14 +574,19 @@ impl Wallet {
             .await;
         // the receive is saved before the TX goes out
         let (mut res, tx) = self.commit(cp, res, |_| false).await?;
-        if broadcast
-            && matches!(
-                res.status,
-                TransferStatus::WaitingConfirmations | TransferStatus::WaitingSafeHeight
-            )
-        {
+        // the TX pays the seller: it goes out only once the history bought is at the safe height
+        if res.status != TransferStatus::WaitingConfirmations {
+            return Ok(res);
+        }
+        if broadcast {
             self._broadcast_tx(tx).await?;
             res.broadcast = true;
+        }
+        if let Some(row) = self.database.get_wallet_transaction_by_txid(&res.txid)? {
+            self.database
+                .del_reserved_txos_for_wallet_transaction(row.idx)?;
+            self.update_backup_info(false)?;
+            self.flush().await?;
         }
         Ok(res)
     }
@@ -658,7 +673,15 @@ impl Wallet {
                         .get(&self.get_receive_dir(&transfer))
                         == Some(&consignment_bytes) =>
             {
-                return Ok((result(batch_transfer.status), tx));
+                let mut status = batch_transfer.status;
+                if status == TransferStatus::WaitingSafeHeight
+                    && let Some(updated) = self
+                        ._wait_safe_height_async(&batch_transfer, &db_data)
+                        .await?
+                {
+                    status = updated.status;
+                }
+                return Ok((result(status), tx));
             }
             status => {
                 return Err(invalid_listing(format!("the receive is {status:?}")));
@@ -952,7 +975,7 @@ impl Wallet {
     /// End buying a pre-signed listing: check the signed purchase PSBT against the listing, re-bind
     /// the listing's consignment to its TX and accept it as
     /// [`Wallet::accept_presigned_receive`] does (validated, saved, then broadcast with
-    /// `broadcast`).
+    /// `broadcast` once the history bought is at the safe height).
     pub async fn presigned_buy_end(
         &mut self,
         online: Online,
@@ -975,19 +998,13 @@ impl Wallet {
         let res = self
             .accept_presigned_receive(online, recipient_id, completed, broadcast)
             .await;
-        // the reserved coins: released when the purchase fails, spent by it otherwise
+        // the reserved coins: released when the purchase fails; once accepted, the TX spends them
+        // (released by `accept_presigned_receive`); kept while the history waits for the safe height
         let refused = res
             .as_ref()
             .is_ok_and(|r| r.status == TransferStatus::Failed);
-        if let Some(row) = self.database.get_wallet_transaction_by_txid(&txid)?
-            && res.is_ok()
-        {
-            if refused {
-                self.database.del_wallet_transaction(row.idx)?;
-            } else {
-                self.database
-                    .del_reserved_txos_for_wallet_transaction(row.idx)?;
-            }
+        if refused && let Some(row) = self.database.get_wallet_transaction_by_txid(&txid)? {
+            self.database.del_wallet_transaction(row.idx)?;
             self.update_backup_info(false)?;
             self.flush().await?;
         }
@@ -1339,5 +1356,183 @@ mod tests {
                 .iter()
                 .any(|b| b.tx.compute_txid() == tx.compute_txid())
         );
+    }
+
+    // A purchase whose history is not at the safe height yet: accepting it again does not
+    // broadcast the TX (it pays the seller) until the history is deep enough.
+    #[test]
+    fn a_purchase_is_broadcast_only_once_its_history_is_at_the_safe_height() {
+        use crate::database::{DbAssetTransferActMod, DbBatchTransferActMod, DbTransferActMod};
+        use crate::utils::BROADCAST_TXIDS;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+
+        let unsafe_txid = "55".repeat(32);
+        // tip 100, min confirmations 1: the safe height is 100
+        let history_height = Arc::new(AtomicU32::new(101));
+        let height = history_height.clone();
+        let status_path = format!("/tx/{unsafe_txid}/status");
+        let raw_path = format!("/tx/{unsafe_txid}/raw");
+        let raw = bdk_wallet::bitcoin::consensus::serialize(&BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        });
+        let url = crate::wallet::online::fake_esplora(move |path| {
+            if path == status_path {
+                let (h, t, hash) = (
+                    height.load(Ordering::SeqCst),
+                    1_600_000_000,
+                    "00".repeat(32),
+                );
+                let body = format!(
+                    r#"{{"confirmed":true,"block_height":{h},"block_hash":"{hash}","block_time":{t}}}"#
+                );
+                return ("200 OK", body.into_bytes());
+            }
+            if path == raw_path {
+                return ("200 OK", raw.clone());
+            }
+            match path {
+                "/blocks/tip/height" => ("200 OK", b"100".to_vec()),
+                "/tx" => ("200 OK", vec![]),
+                _ => ("404 Not Found", vec![]),
+            }
+        });
+        let mut buyer = wallet();
+        buyer.online_data = Some(OnlineData::for_test(&url));
+        let online = Online { id: 1 };
+
+        let (coin, txout) = fund(&mut buyer, 50_000, 0x33);
+        let l = listing(300, 20_000, 0xd3);
+        let seal = buyer
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let psbt = Psbt::from_str(
+            &presigned_buy_psbt(
+                &l.template,
+                vec![PresignedInput {
+                    outpoint: coin.to_string(),
+                    sats: 50_000,
+                    script: txout.script_pubkey.to_hex_string(),
+                    tx: None,
+                }],
+                &seal.to_hex_string(),
+                vec![],
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        buyer.bdk_wallet.insert_txout(
+            psbt.unsigned_tx.input[PRESIGNED_SELLER_INDEX].previous_output,
+            l.seller_prev.clone(),
+        );
+        buyer
+            ._record_vanilla_begin(&psbt, WalletTransactionType::PresignedPurchase)
+            .unwrap();
+        let reserved = |buyer: &Wallet| {
+            buyer
+                .get_reserved_vanilla_outpoints()
+                .unwrap()
+                .contains(&coin)
+        };
+        let mut tx = psbt.unsigned_tx.clone();
+        for (i, input) in tx.input.iter_mut().enumerate() {
+            input.witness = psbt.inputs[i]
+                .final_script_witness
+                .clone()
+                .unwrap_or_else(|| Witness::from_slice(&[[1u8; 64]]));
+        }
+        let txid = tx.compute_txid().to_string();
+        let info = presigned_listing_info(&l.template).unwrap();
+        let completed = complete_presigned_consignment(
+            &l.consignment,
+            &info.template_txid,
+            &serialize_hex(&tx),
+        )
+        .unwrap();
+
+        // the receive, accepted with unsafe history
+        let recipient_id = recipient_id_from_script_buf(seal, BitcoinNetwork::Regtest);
+        let batch_idx = buyer
+            .database
+            .set_batch_transfer(DbBatchTransferActMod {
+                txid: ActiveValue::Set(Some(txid.clone())),
+                status: ActiveValue::Set(TransferStatus::WaitingSafeHeight),
+                min_confirmations: ActiveValue::Set(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let asset_transfer_idx = buyer
+            .database
+            .set_asset_transfer(DbAssetTransferActMod {
+                user_driven: ActiveValue::Set(true),
+                batch_transfer_idx: ActiveValue::Set(batch_idx),
+                asset_id: ActiveValue::Set(Some(l.asset_id.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+        buyer
+            .database
+            .set_transfer(DbTransferActMod {
+                asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                incoming: ActiveValue::Set(true),
+                recipient_id: ActiveValue::Set(Some(recipient_id.clone())),
+                recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Witness {
+                    vout: Some(PRESIGNED_SEAL_VOUT),
+                })),
+                requested_assignment: ActiveValue::Set(Some(Assignment::Fungible(300))),
+                ..Default::default()
+            })
+            .unwrap();
+        buyer
+            .database
+            .set_presigned_receives(vec![recipient_id.clone()]);
+        buyer
+            .received_consignments
+            .insert(recipient_id.clone(), completed.clone());
+        buyer
+            .received_unsafe_txids
+            .insert(recipient_id.clone(), BTreeSet::from([unsafe_txid]));
+        let accept = |buyer: &mut Wallet| {
+            crate::block_on(buyer.accept_presigned_receive(
+                online,
+                recipient_id.clone(),
+                completed.clone(),
+                true,
+            ))
+            .unwrap()
+        };
+        BROADCAST_TXIDS.with_borrow_mut(|b| b.clear());
+
+        // the history is above the safe height: not broadcast
+        let res = accept(&mut buyer);
+        assert_eq!(res.status, TransferStatus::WaitingSafeHeight);
+        assert!(!res.broadcast);
+        assert!(BROADCAST_TXIDS.with_borrow(|b| b.is_empty()));
+        // the buyer's coins stay reserved for the TX
+        assert!(reserved(&buyer));
+
+        // the history is at the safe height: accepted and broadcast
+        history_height.store(100, Ordering::SeqCst);
+        let res = accept(&mut buyer);
+        assert_eq!(res.status, TransferStatus::WaitingConfirmations);
+        assert!(res.broadcast);
+        assert_eq!(res.txid, txid);
+        assert_eq!(BROADCAST_TXIDS.with_borrow(|b| b.clone()), vec![txid]);
+        let batch = buyer
+            .database
+            .iter_batch_transfers()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.idx == batch_idx)
+            .unwrap();
+        assert_eq!(batch.status, TransferStatus::WaitingConfirmations);
+        assert!(!reserved(&buyer));
     }
 }
