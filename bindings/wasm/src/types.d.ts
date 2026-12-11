@@ -371,6 +371,12 @@ export interface BtcBalance {
     colored: Balance;
 }
 
+/** A media as the fork took it: the bytes, and a MIME type the wallet ignores. */
+export interface MediaInput {
+    bytes: Uint8Array;
+    mime?: string;
+}
+
 export interface Media {
     filePath: string;
     digest: string;
