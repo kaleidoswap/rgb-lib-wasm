@@ -2084,8 +2084,16 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Return the inputs reserved by colored operations.
+    /// Return the outputs no operation may use: the inputs reserved by colored operations (see
+    /// [`Wallet::operation_reserved_outpoints`]) and the outputs reserved for pre-signed sales.
     pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(false));
+        Ok(reserved)
+    }
+
+    /// Return the inputs reserved by colored operations.
+    pub(crate) fn operation_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
         Ok(self
             .database
             .iter_reserved_txos()?
@@ -3564,7 +3572,11 @@ impl Wallet {
         Ok(psbt.to_string())
     }
 
-    fn _sign_psbt(&self, psbt: &mut Psbt, sign_options: Option<SignOptions>) -> Result<(), Error> {
+    pub(crate) fn _sign_psbt(
+        &self,
+        psbt: &mut Psbt,
+        sign_options: Option<SignOptions>,
+    ) -> Result<(), Error> {
         let sign_options = sign_options.unwrap_or_default();
         let [colored, vanilla] = &self.signers;
         self.bdk_wallet
@@ -4302,11 +4314,33 @@ impl Wallet {
     pub fn get_asset_balance(&self, asset_id: String) -> Result<Balance, Error> {
         info!(self.logger, "Getting balance for asset '{}'...", asset_id);
         self.database.check_asset_exists(asset_id.clone())?;
-        let balance = self
-            .database
-            .get_asset_balance(asset_id, None, None, None, None, None);
+        let mut balance =
+            self.database
+                .get_asset_balance(asset_id.clone(), None, None, None, None, None)?;
+        // what an open instant offer (or the caller) holds cannot be sent
+        let listed: HashSet<Outpoint> = self
+            .presigned_reserved_outpoints(true)
+            .into_iter()
+            .collect();
+        if !listed.is_empty() {
+            let txos: Vec<DbTxo> = self
+                .database
+                .iter_txos()?
+                .into_iter()
+                .filter(|t| !t.spent && listed.contains(&t.outpoint()))
+                .collect();
+            let held: u64 = self
+                .database
+                .get_rgb_allocations(txos, None, None, None, None)?
+                .iter()
+                .flat_map(|u| u.rgb_allocations.iter())
+                .filter(|a| a.asset_id.as_deref() == Some(asset_id.as_str()) && a.settled())
+                .map(|a| a.assignment.main_amount())
+                .sum();
+            balance.spendable = balance.spendable.saturating_sub(held);
+        }
         info!(self.logger, "Get asset balance completed");
-        balance
+        Ok(balance)
     }
 
     /// Return the [`BtcBalance`] of the internal Bitcoin wallets.
@@ -4544,6 +4578,8 @@ impl Wallet {
                 WalletTransactionType::CreateUtxos => create_utxos_txids.push(tx.txid.clone()),
                 WalletTransactionType::Drain => drain_txids.push(tx.txid.clone()),
                 WalletTransactionType::SendBtc => send_btc_txids.push(tx.txid.clone()),
+                // the purchase also has a receive: listed as an RGB transfer TX below
+                WalletTransactionType::PresignedPurchase => {}
             }
         }
         let rgb_send_txids: Vec<String> = self
@@ -4577,7 +4613,12 @@ impl Wallet {
                     _ => None,
                 };
                 let (sent, received) = self.bdk_wallet.sent_and_received(&t.tx_node);
-                let fee = self.bdk_wallet.calculate_fee(&t.tx_node).unwrap();
+                // a TX spending another wallet's output (a pre-signed sale) has a fee only
+                // once that output is known to BDK
+                let fee = self
+                    .bdk_wallet
+                    .calculate_fee(&t.tx_node)
+                    .unwrap_or(BdkAmount::ZERO);
                 Transaction {
                     transaction_type,
                     txid,

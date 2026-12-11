@@ -539,6 +539,13 @@ pub enum Error {
         version: String,
     },
 
+    /// A pre-signed listing (instant offer) or its purchase failed a check
+    #[error("Invalid pre-signed listing: {details}")]
+    InvalidPresignedListing {
+        /// Error details
+        details: String,
+    },
+
     /// The provided PSBT could not be parsed
     #[error("Invalid PSBT: {details}")]
     InvalidPsbt {
@@ -751,6 +758,13 @@ pub enum Error {
     /// Output created is under the dust limit
     #[error("Output below the dust limit")]
     OutputBelowDustLimit,
+
+    /// The output cannot be listed in a pre-signed sale, or the offer cannot change
+    #[error("Cannot pre-sign the sale: {details}")]
+    PresignedSaleRefused {
+        /// Error details
+        details: String,
+    },
 
     /// Error contacting the RGB proxy
     #[error("Proxy error: {details}")]
