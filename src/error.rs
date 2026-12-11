@@ -387,6 +387,13 @@ pub enum Error {
     #[error("Invalid backup data")]
     InvalidBackup,
 
+    /// State saved by an older wallet requires the original transfer workflow.
+    #[error("Cannot restore this older backup: {details}")]
+    UnsupportedLegacyBackupState {
+        /// The state the importer cannot safely translate.
+        details: String,
+    },
+
     /// The consignment is invalid
     #[error("Invalid consignment")]
     InvalidConsignment,
