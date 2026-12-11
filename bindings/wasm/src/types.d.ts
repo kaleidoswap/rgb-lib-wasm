@@ -799,3 +799,70 @@ export interface ConsignmentValidation {
     /** Inspection of the validated consignment, or null when not requested. */
     inspection: ConsignmentInspection | null;
 }
+
+/** What an accepted HTLC lock must be: one asset, its schema and the exact assignment. */
+export interface ExpectedTransfer {
+    assetId: string;
+    assetSchema: AssetSchema;
+    assignment: AssignmentInput;
+}
+
+/** An accepted HTLC lock: the consignment (strict-encoded, hex) and what it assigns to the lock. */
+export interface AcceptedHtlcLock {
+    consignment: string;
+    assignments: Assignment[];
+}
+
+/** A witness recipient of an out-of-band send and the output it is paid on. */
+export interface OutOfBandRecipient {
+    recipientId: string;
+    vout: number;
+}
+
+/** The kept consignment (base64) of an out-of-band send, with its recipients' outputs. */
+export interface OutOfBandTransfer {
+    consignment: string;
+    txid: string;
+    recipients: OutOfBandRecipient[];
+}
+
+export interface AssetColoringInfoInput {
+    /** Final output index (as a string key) to amount. */
+    outputMap: Record<string, number | bigint>;
+    staticBlinding?: number | bigint | null;
+}
+
+export interface ColoringInfoInput {
+    assetInfoMap: Record<string, AssetColoringInfoInput>;
+    staticBlinding?: number | bigint | null;
+    nonce?: number | bigint | null;
+}
+
+/** When a prepared PSBT operation may be failed by the expiry sweep. */
+export type PsbtOpExpiry = "default" | "never" | { at: number | bigint };
+
+export type PsbtOperationStatus = "prepared" | "applied" | "failed" | "settled";
+
+export type PsbtBroadcastState = "not_attempted" | "attempted" | "observed" | "ambiguous";
+
+/** One assignment a PSBT operation's transitions make; `vout` is null for a concealed seal. */
+export interface PsbtOpAllocation {
+    assetId: string;
+    vout: number | null;
+    assignment: Assignment;
+}
+
+export interface PsbtOpPrepareResult {
+    operationId: string;
+    coloredPsbt: string;
+    allocations: PsbtOpAllocation[];
+}
+
+export interface PsbtOperation {
+    operationId: string;
+    coloredPsbt: string;
+    status: PsbtOperationStatus;
+    broadcast: PsbtBroadcastState;
+    txid: string;
+    allocations: PsbtOpAllocation[];
+}
