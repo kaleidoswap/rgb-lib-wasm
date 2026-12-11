@@ -10,7 +10,7 @@ use wasm_bindgen::prelude::*;
 use rgb_lib_wasm::wallet::Wallet;
 use rgb_lib_wasm::wallet::{
     Online, OnlineOptions, Recipient, RefreshFilter, RefreshResult, SinglesigKeys, SyncOptions,
-    WalletData,
+    Utxo, WalletData,
 };
 
 /// Serialize to JsValue: 64-bit numbers as BigInt, maps as objects, a missing value as null.
@@ -813,6 +813,27 @@ impl WasmWallet {
         )
         .await?;
         to_js(&unspents)
+    }
+
+    /// List the vanilla (uncolored) wallet's unspent outputs. Syncs first unless `skipSync` is
+    /// true; `minConfirmations` above 0 drops outputs with fewer confirmations.
+    #[wasm_bindgen(js_name = "listUnspentsVanilla", unchecked_return_type = "Utxo[]")]
+    pub async fn list_unspents_vanilla(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        #[wasm_bindgen(js_name = "skipSync")] skip_sync: bool,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
+        let online = from_js::<Online>(online, "Online object")?;
+        let mut wallet = self.inner.borrow_mut();
+        let unspents = abortable(
+            signal,
+            wallet.list_unspents_vanilla(online, min_confirmations, skip_sync),
+        )
+        .await?;
+        let utxos: Vec<Utxo> = unspents.into_iter().map(Into::into).collect();
+        to_js(&utxos)
     }
 
     /// List Bitcoin transactions. Syncs first unless `skipSync` is true.
@@ -2554,6 +2575,24 @@ impl WasmWallet {
         let mut wallet = self.inner.borrow_mut();
         let changed = wallet.sync_presigned_offers(online).await.map_err(js_err)?;
         to_js(&changed)
+    }
+
+    /// Import the asset of a consignment (a pre-signed listing's) whose TX `txid` is not
+    /// broadcast yet, so a receive of it can be made before buying.
+    #[wasm_bindgen(js_name = "saveNewAsset")]
+    pub async fn save_new_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        consignment: Vec<u8>,
+        txid: String,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<(), JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let consignment =
+            <rgb_lib_wasm::RgbTransfer as rgb_lib_wasm::FileContent>::load(&consignment[..])
+                .map_err(|_| js_err(rgb_lib_wasm::Error::InvalidConsignment))?;
+        let wallet = self.inner.borrow();
+        abortable(signal, wallet.save_new_asset(online, consignment, txid)).await
     }
 
     /// Mark the reserved output `outpoint` spent once a confirmed TX spent it (settling its offer
