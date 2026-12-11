@@ -424,6 +424,22 @@ impl super::Wallet {
         self.backup_to_store().await.map(Some)
     }
 
+    /// Restore, into this wallet, the state of an encrypted backup made by
+    /// [`Wallet::backup`](super::Wallet::backup) of the same wallet (same keys and fixed
+    /// settings), as [`Self::restore_from_store`] does with the backup store. A backup of an
+    /// older version is upgraded. A failed restore changes nothing, unless only the save fails:
+    /// then the restored state stays in memory and the call returns [`Error::Database`].
+    pub async fn restore_backup_into(
+        &mut self,
+        backup_bytes: &[u8],
+        password: &str,
+    ) -> Result<(), Error> {
+        self.restore_payload(open_backup(backup_bytes, password)?)?;
+        self.flush().await?;
+        super::idb_store::request_persistent_storage();
+        Ok(())
+    }
+
     /// Download and restore wallet state from the configured backup store.
     /// A failed restore changes nothing, unless only the save fails.
     /// Then the restored state stays in memory and the call returns [`Error::Database`].

@@ -2595,6 +2595,20 @@ impl WasmWallet {
         abortable(signal, wallet.save_new_asset(online, consignment, txid)).await
     }
 
+    /// Restore, into this wallet, an encrypted backup made by `backup` of the same wallet.
+    #[wasm_bindgen(js_name = "restoreBackupInto")]
+    pub async fn restore_backup_into(
+        &self,
+        #[wasm_bindgen(js_name = "backupBytes")] backup_bytes: Vec<u8>,
+        password: String,
+    ) -> Result<(), JsValue> {
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .restore_backup_into(&backup_bytes, &password)
+            .await
+            .map_err(js_err)
+    }
+
     /// Mark the reserved output `outpoint` spent once a confirmed TX spent it (settling its offer
     /// and dropping its reservation). Returns `false` while it is unspent or spent only by an
     /// unconfirmed TX.
