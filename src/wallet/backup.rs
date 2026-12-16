@@ -370,7 +370,7 @@ impl super::Wallet {
 
 /// Parse a backup payload, upgrading one made by 1.0.0-ks.9 or older (see
 /// [`super::idb_store::upgrade_legacy_snapshot`]).
-fn parse_payload(json: &[u8]) -> Result<WalletBackupPayload, Error> {
+pub(super) fn parse_payload(json: &[u8]) -> Result<WalletBackupPayload, Error> {
     let value = serde_json::from_slice(json).map_err(|_| Error::InvalidBackup)?;
     if is_ks3_payload(&value) {
         return Err(Error::UnsupportedLegacyBackupState {
@@ -401,7 +401,15 @@ fn is_ks3_payload(value: &serde_json::Value) -> bool {
 
 fn parse_manifest_payload(mut value: serde_json::Value) -> Result<WalletBackupPayload, Error> {
     super::idb_store::upgrade_legacy_snapshot(&mut value);
-    serde_json::from_value(value).map_err(|_| Error::InvalidBackup)
+    serde_json::from_value(value).map_err(|e| {
+        // Only this message is sure to hold a field name and no wallet data.
+        let message = e.to_string();
+        if message.starts_with("missing field") {
+            Error::UnsupportedLegacyBackupState { details: message }
+        } else {
+            Error::InvalidBackup
+        }
+    })
 }
 
 /// Decode, decrypt and parse a backup.
