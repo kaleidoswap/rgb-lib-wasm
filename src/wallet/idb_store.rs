@@ -260,7 +260,96 @@ struct SnapshotVersion {
 pub(crate) fn upgrade_legacy_snapshot(json: &mut serde_json::Value) -> bool {
     let tokens = upgrade_fork_tokens(json);
     let fields = upgrade_fork_fields(json);
-    upgrade_unversioned_snapshot(json) || tokens || fields
+    let sends = upgrade_saved_sends(json);
+    upgrade_unversioned_snapshot(json) || tokens || fields || sends
+}
+
+/// Upgrade, in place, the saved sends of a snapshot written by the fork up to 1.0.0-ks.9. They
+/// named a spent UTXO by its row in the `txos` table, where newer ones use its outpoint, and had
+/// no creation time. The keys of `AssignmentsCollection` are handled by its serde alias. Return
+/// whether anything was upgraded.
+///
+/// A send that spends a UTXO missing from the DB cannot be ended, so only its batch data is
+/// dropped: the wallet must open anyway.
+pub(crate) fn upgrade_saved_sends(json: &mut serde_json::Value) -> bool {
+    use serde_json::{Map, Value, json};
+
+    let rows =
+        |table: &str| -> Vec<Value> { json["db"][table].as_array().cloned().unwrap_or_default() };
+    let outpoints: HashMap<String, String> = rows("txos")
+        .iter()
+        .filter_map(|t| {
+            let outpoint = format!("{}:{}", t["txid"].as_str()?, t["vout"].as_u64()?);
+            Some((t["idx"].as_i64()?.to_string(), outpoint))
+        })
+        .collect();
+    let created: HashMap<String, Value> = rows("batch_transfers")
+        .iter()
+        .filter_map(|b| Some((b["txid"].as_str()?.to_string(), b["created_at"].clone())))
+        .collect();
+
+    // replace the row indexes that key a map with outpoints, `None` if one is unknown
+    let by_outpoint = |map: &Value| -> Option<Value> {
+        let mut new = Map::new();
+        for (idx, value) in map.as_object()? {
+            new.insert(outpoints.get(idx)?.clone(), value.clone());
+        }
+        Some(Value::Object(new))
+    };
+    let upgrade = |artifact: &Value, created_at: Value| -> Option<(Value, Value)> {
+        let mut batch = artifact["batch_info"].clone();
+        let mut infos = artifact["asset_infos"].clone();
+        if let Some(batch) = batch.as_object_mut() {
+            batch.insert("created_at".into(), created_at);
+            for moved in batch
+                .get_mut("extra_allocations")?
+                .as_object_mut()?
+                .values_mut()
+            {
+                *moved = by_outpoint(moved)?;
+            }
+        }
+        for info in infos.as_object_mut()?.values_mut() {
+            info["assignments_spent"] = by_outpoint(&info["assignments_spent"])?;
+            let spend = info.get_mut("asset_spend")?.as_object_mut()?;
+            let mut inputs: Vec<(i64, Value)> = vec![];
+            for (idx, outpoint) in spend.remove("txo_map")?.as_object()? {
+                inputs.push((idx.parse().ok()?, outpoint.clone()));
+            }
+            inputs.sort_by_key(|(idx, _)| *idx);
+            let inputs: Vec<Value> = inputs.into_iter().map(|(_, o)| o).collect();
+            spend.insert("input_outpoints".into(), json!(inputs));
+        }
+        Some((batch, infos))
+    };
+
+    let Some(artifacts) = json
+        .get_mut("transfer_artifacts")
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut upgraded = false;
+    for (txid, artifact) in artifacts {
+        let old_batch = artifact["batch_info"]
+            .as_object()
+            .is_some_and(|b| !b.contains_key("created_at"));
+        let old_infos = artifact["asset_infos"]
+            .as_object()
+            .is_some_and(|i| i.values().any(|i| i["asset_spend"]["txo_map"].is_object()));
+        if !old_batch && !old_infos {
+            continue;
+        }
+        let created_at = created
+            .get(txid)
+            .cloned()
+            .unwrap_or_else(|| json!(crate::utils::now().unix_timestamp()));
+        let (batch, infos) = upgrade(artifact, created_at).unwrap_or((Value::Null, json!({})));
+        artifact["batch_info"] = batch;
+        artifact["asset_infos"] = infos;
+        upgraded = true;
+    }
+    upgraded
 }
 
 /// Upgrade, in place, the fields a snapshot written by the fork up to 1.0.0-ks.16 has in another
@@ -610,6 +699,93 @@ mod legacy_snapshot_tests {
         let mut wallet = Wallet::build(wallet_data, keys).unwrap();
         wallet.restore_from_snapshot(snapshot).unwrap();
         wallet
+    }
+
+    /// The saved sends of [`KS9_SENDS`], written by 1.0.0-ks.9 with the keys of the browser build,
+    /// in the ks.9 wallet: "aa" also has a batch transfer, "bb" was only begun.
+    fn ks9_with_sends() -> Value {
+        let mut json = ks9()["snapshot"].clone();
+        json["transfer_artifacts"] = serde_json::from_str(KS9_SENDS).unwrap();
+        let batches = json["db"]["batch_transfers"].as_array_mut().unwrap();
+        let mut batch = batches[0].clone();
+        batch["idx"] = 4.into();
+        batch["txid"] = "aa".repeat(32).into();
+        batch["status"] = "WaitingCounterparty".into();
+        batch["created_at"] = 1234.into();
+        batches.push(batch);
+        json
+    }
+
+    const KS9_SENDS: &str = include_str!("../../tests/fixtures/ks9_saved_sends.json");
+
+    #[test]
+    fn a_ks9_snapshot_keeps_its_saved_sends() {
+        let op = |vout| crate::Outpoint {
+            txid: "11".repeat(32),
+            vout,
+        };
+        let mut json = ks9_with_sends();
+        // the begun send of BTC in the fixture spends the same UTXO
+        json["db"]["wallet_transactions"] = serde_json::json!([]);
+        assert!(upgrade_legacy_snapshot(&mut json));
+        let once = json.clone();
+        assert!(!upgrade_legacy_snapshot(&mut json));
+        assert_eq!(json, once);
+
+        let snapshot = decode_snapshot(&json.to_string()).unwrap();
+        for (txid, vout) in [("aa", 0), ("bb", 1)] {
+            let sends = &snapshot.transfer_artifacts[&txid.repeat(32)];
+            let batch = sends.batch_info.as_ref().unwrap();
+            let info = &sends.asset_infos["asset"];
+            assert_eq!(info.asset_spend.input_outpoints, vec![op(vout)]);
+            assert_eq!(info.asset_spend.assignments_collected.fungible, 7);
+            assert_eq!(info.assignments_needed.fungible, 5);
+            let spent: bdk_wallet::bitcoin::OutPoint = op(vout).into();
+            assert_eq!(info.assignments_spent[&spent].len(), 1);
+            assert_eq!(batch.extra_allocations["other"][&spent].len(), 1);
+            assert_eq!(sends.signed_tx, Some(vec![9]));
+            assert!(sends.fascia.is_some());
+            if txid == "aa" {
+                assert_eq!(batch.created_at, 1234);
+            } else {
+                assert!(batch.created_at > 1_700_000_000);
+            }
+        }
+        // the inputs of the send not broadcast yet stay reserved
+        let reserved = json["db"]["reserved_txos"].as_array().unwrap();
+        assert!(
+            reserved
+                .iter()
+                .any(|r| r["reserved_for_colored"] == 4 && r["vout"] == 0),
+            "{reserved:?}"
+        );
+    }
+
+    // The cloud backup goes through the same upgrade as the local snapshot.
+    #[test]
+    fn a_ks9_backup_with_saved_sends_restores_its_assets() {
+        let json = ks9_with_sends();
+        let payload = crate::wallet::backup::parse_payload(json.to_string().as_bytes()).unwrap();
+        assert_eq!(payload.transfer_artifacts.len(), 2);
+        let wallet = crate::wallet::backup::wallet_from_payload(payload, ":memory:").unwrap();
+        let assets = serde_json::to_value(wallet.list_assets(vec![]).unwrap()).unwrap();
+        assert_eq!(assets["nia"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_saved_send_of_an_unknown_utxo_does_not_block_the_wallet() {
+        let mut json = ks9_with_sends();
+        json["db"]["txos"].as_array_mut().unwrap().remove(0);
+        assert!(upgrade_legacy_snapshot(&mut json));
+        let snapshot = decode_snapshot(&json.to_string()).unwrap();
+        let lost = &snapshot.transfer_artifacts[&"aa".repeat(32)];
+        assert!(lost.batch_info.is_none() && lost.asset_infos.is_empty());
+        assert_eq!(lost.signed_tx, Some(vec![9]));
+        assert!(
+            snapshot.transfer_artifacts[&"bb".repeat(32)]
+                .batch_info
+                .is_some()
+        );
     }
 
     #[test]
