@@ -54,6 +54,14 @@ pub(crate) struct WalletSnapshot {
     pub(crate) backup_versions: HashMap<String, i64>,
 }
 
+/// What a save reads of the stored snapshot. The rest can have the shape of an older version,
+/// which only a load upgrades.
+#[derive(Deserialize)]
+struct SnapshotOrigin {
+    writer: u64,
+    sequence: u64,
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_name = IDBDatabase)]
@@ -110,7 +118,7 @@ pub(crate) async fn save_snapshot(
         let json = existing
             .as_string()
             .ok_or_else(|| "IndexedDB value is not a string".to_string())?;
-        let existing: WalletSnapshot =
+        let existing: SnapshotOrigin =
             serde_json::from_str(&json).map_err(|e| format!("Deserialize error: {e}"))?;
         if (existing.writer != snapshot.writer
             && Some((existing.writer, existing.sequence)) != loaded)
@@ -935,6 +943,19 @@ mod legacy_snapshot_tests {
         assert!(upgrade_legacy_snapshot(&mut json));
         assert_eq!(json["db"]["next_token_idx"], 1);
         assert!(decode_snapshot(&json.to_string()).is_ok());
+    }
+
+    // The save after a load finds the old snapshot under the same key.
+    #[test]
+    fn a_save_reads_the_origin_of_an_older_snapshot() {
+        for fixture in [KS9, KS16] {
+            let fixture: Value = serde_json::from_str(fixture).unwrap();
+            let old = &fixture["snapshot"];
+            assert!(serde_json::from_str::<WalletSnapshot>(&old.to_string()).is_err());
+            let origin: SnapshotOrigin = serde_json::from_str(&old.to_string()).unwrap();
+            assert_eq!(origin.writer, old["writer"].as_u64().unwrap());
+            assert_eq!(origin.sequence, old["sequence"].as_u64().unwrap());
+        }
     }
 
     #[test]
