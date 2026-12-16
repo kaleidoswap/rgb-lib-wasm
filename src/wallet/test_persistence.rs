@@ -72,6 +72,34 @@ mod persistence {
         assert_eq!(asset_ids(assets), held);
     }
 
+    /// Test: a wallet saved by 1.0.0-ks.16, which used the same key, opens, saves over the old
+    /// snapshot and loads again.
+    #[wasm_bindgen_test]
+    async fn test_ks16_wallet_is_saved_over_its_old_snapshot() {
+        use rgb_lib_wasm::wallet::idb_store::put_raw;
+        use rgb_lib_wasm::wallet::offline::idb_key_for;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/ks16_wallet.json")).unwrap();
+        let mnemonic = fixture["mnemonic"].as_str().unwrap().to_string();
+        let fingerprint = fixture["snapshot"]["manifest"]["master_fingerprint"]
+            .as_str()
+            .unwrap();
+        let data_dir = format!("/tmp/ks16-{}", js_sys::Date::now());
+        let key = idb_key_for(&std::path::PathBuf::from(&data_dir).join(fingerprint));
+        put_raw(&key, &fixture["snapshot"].to_string())
+            .await
+            .unwrap();
+
+        let load = || Wallet::load(&data_dir, fingerprint, Some(mnemonic.clone()));
+        let wallet = load().await.unwrap();
+        let held = wallet.list_assets(vec![]).unwrap();
+        wallet.flush().await.unwrap();
+        let saved = load_snapshot(&key).await.unwrap().unwrap();
+        assert!(saved.sequence > fixture["snapshot"]["sequence"].as_u64().unwrap());
+        assert_eq!(load().await.unwrap().list_assets(vec![]).unwrap(), held);
+    }
+
     /// Test: a save at or below the stored sequence fails and keeps the snapshot.
     #[wasm_bindgen_test]
     async fn test_stale_save_errors_and_keeps_snapshot() {
