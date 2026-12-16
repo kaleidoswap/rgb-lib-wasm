@@ -6361,6 +6361,8 @@ pub struct AssignmentsCollection {
     /// Fungible assignments
     pub fungible: u64,
     /// Non-fungible assignments
+    // the name in the data saved by 1.0.0-ks.9 and older
+    #[serde(alias = "non_fungible")]
     pub non_fungible: bool,
     /// Inflation assignments
     pub inflation: u64,

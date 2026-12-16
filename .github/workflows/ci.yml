@@ -68,6 +68,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
       - run: cargo test --lib --features camel_case js_shape_
+      # the browser build saves wallets with this feature, which renames some fields
+      - run: cargo test --lib --features camel_case saved_send
       - run: cargo test --test rgb_lib_paths
       - run: cargo test --test docs
       - run: cargo test --no-default-features --lib
