@@ -1849,6 +1849,14 @@ impl InMemoryDb {
             .retain(|t| !(t.txid == txid && t.vout == vout));
     }
 
+    /// Match history without cloning PSBTs and consignments for every transfer.
+    pub(crate) fn has_psbt_op_for_batch(&self, batch: &DbBatchTransfer) -> bool {
+        self.psbt_ops.borrow().iter().any(|op| {
+            op.batch_transfer_idx == Some(batch.idx)
+                && batch.txid.as_deref() == Some(op.txid.as_str())
+        })
+    }
+
     pub(crate) fn iter_psbt_ops(&self) -> Result<Vec<DbPsbtOp>, InternalError> {
         Ok(self.psbt_ops.borrow().clone())
     }

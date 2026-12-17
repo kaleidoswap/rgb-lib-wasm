@@ -2668,6 +2668,23 @@ mod psbt_op_tests {
                 .any(|c| c.r#type == ColoringType::Change)
         );
 
+        // The popup reads history on unlock, including outgoing PSBT operations.
+        let history = wallet
+            .list_transfers(
+                crate::wallet::AssetFilter::AnyOrNone,
+                crate::wallet::TransferScope::BatchTransfer(batch_transfer.idx),
+            )
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, crate::wallet::TransferKind::Send);
+        assert_eq!(history[0].txid.as_deref(), Some(txid.as_str()));
+        let mut unrelated = batch_transfer.clone();
+        unrelated.txid = Some(FOREIGN_TXID.to_owned());
+        assert!(!wallet.database.has_psbt_op_for_batch(&unrelated));
+        unrelated = batch_transfer.clone();
+        unrelated.idx += 1;
+        assert!(!wallet.database.has_psbt_op_for_batch(&unrelated));
+
         // lookups
         assert_eq!(wallet.psbt_op_by_txid(&txid).unwrap().operation_id, op);
         let spending = wallet.psbt_ops_spending(outpoint.into()).unwrap();

@@ -4838,10 +4838,23 @@ impl Wallet {
                 }
             }
         } else {
-            match asset_transfer
-                .transition_type
-                .expect("outgoing asset transfers record their transition")
-            {
+            // psbt_op_record_batch stores outgoing HTLC transfers without a transition.
+            // Only infer a transfer for a matching operation, never for arbitrary missing data.
+            let transition = match asset_transfer.transition_type {
+                Some(transition) => transition,
+                None if self.database.has_psbt_op_for_batch(batch_transfer) => {
+                    TypeOfTransition::Transfer
+                }
+                None => {
+                    return Err(Error::Internal {
+                        details: format!(
+                            "missing transition for outgoing asset transfer {}",
+                            asset_transfer.idx
+                        ),
+                    });
+                }
+            };
+            match transition {
                 TypeOfTransition::Transfer
                 | TypeOfTransition::TransferInflation
                 | TypeOfTransition::TransferLink
