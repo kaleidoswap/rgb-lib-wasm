@@ -168,7 +168,6 @@ impl Wallet {
         }
         let seller_txout = utxo.txout.clone();
         let mut psbt = build_template(bdk_op, seller_txout.clone(), payout.clone(), price_sats)?;
-        let template_txid_before = psbt.unsigned_tx.compute_txid().to_string();
 
         // colour the template as a donation transfer of the whole output to the seal (output 2)
         let mut needed = AssignmentsCollection::default();
@@ -213,16 +212,14 @@ impl Wallet {
             beneficiaries_blinded: vec![],
             change_destinations: vec![],
         };
-        // the artifacts are kept only while the consignment is made: the template never goes out
-        let key = format!("presign:{template_txid_before}");
+        // the template never goes out, so nothing of its colouring is saved
         let mut transfer_info_map = BTreeMap::from([(asset_id.clone(), transfer_info)]);
         let mut rejected = HashSet::new();
         let mut reject_lists = RejectLists::new();
-        let prepared = self
+        let Some((fascia_bytes, _)) = self
             ._prepare_rgb_psbt_wasm(
                 &mut psbt,
                 &mut transfer_info_map,
-                &key,
                 true,
                 unspents,
                 &mut runtime,
@@ -232,17 +229,13 @@ impl Wallet {
                 &mut rejected,
                 &mut reject_lists,
             )
-            .await;
-        let artifacts = self.transfer_artifacts.remove(&key);
-        if prepared?.is_none() {
+            .await?
+        else {
             return Err(refused("part of this asset is on its issuer's reject list"));
-        }
-        let artifacts = artifacts.ok_or_else(|| Error::Internal {
-            details: s!("the template was coloured without artifacts"),
-        })?;
-        let fascia = artifacts.fascia()?;
+        };
+        let fascia = fascia_from_bytes(fascia_bytes)?;
         let mut consignments = self
-            ._consignments_from_fascia(&mut runtime, &fascia, &artifacts.asset_infos)
+            ._consignments_from_fascia(&mut runtime, &fascia, &transfer_info_map)
             .await?;
         drop(runtime);
         let consignment = consignments
