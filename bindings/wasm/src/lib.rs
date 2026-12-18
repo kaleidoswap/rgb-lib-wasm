@@ -2989,7 +2989,7 @@ impl WasmWallet {
     pub async fn save_new_asset(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         txid: String,
         signal: Option<JsAbortSignal>,
     ) -> Result<(), JsValue> {
@@ -3005,7 +3005,8 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "restoreBackupInto")]
     pub async fn restore_backup_into(
         &self,
-        #[wasm_bindgen(js_name = "backupBytes")] backup_bytes: Vec<u8>,
+        #[wasm_bindgen(js_name = "backupBytes", unchecked_param_type = "Uint8Array")]
+        backup_bytes: Vec<u8>,
         password: String,
     ) -> Result<(), JsValue> {
         let mut wallet = self.inner.borrow_mut();
@@ -3143,7 +3144,7 @@ impl WasmWallet {
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
         template: String,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         #[wasm_bindgen(js_name = "assetId")] asset_id: String,
         #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
         #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
@@ -3197,7 +3198,7 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
         #[wasm_bindgen(js_name = "signedPsbt")] signed_psbt: String,
         template: String,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
         broadcast: bool,
     ) -> Result<JsValue, JsValue> {
@@ -3230,7 +3231,7 @@ impl WasmWallet {
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
         #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         broadcast: bool,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online(online)?;
@@ -3296,7 +3297,7 @@ pub fn check_presigned_final(
 /// The listing's consignment (raw bytes) re-bound from the template TX to the final TX (hex).
 #[wasm_bindgen(js_name = "completePresignedConsignment")]
 pub fn complete_presigned_consignment(
-    consignment: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: &[u8],
     #[wasm_bindgen(js_name = "templateTxid")] template_txid: &str,
     #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
 ) -> Result<Vec<u8>, JsValue> {
@@ -3315,7 +3316,7 @@ pub fn complete_presigned_consignment(
     unchecked_return_type = "PresignedConsignmentInfo"
 )]
 pub fn check_presigned_consignment(
-    consignment: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: &[u8],
     #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
     #[wasm_bindgen(js_name = "assetId")] asset_id: &str,
     #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
