@@ -740,13 +740,20 @@ impl RgbRuntime {
             .collect()
     }
 
+    /// The contract wrapped in the schema `C`. A contract of another schema, such as a BFA or IFA
+    /// issued before RGB 0.11.2-rc.4, gives [`Error::UnknownRgbSchema`]: the wrapper panics on it.
     pub(crate) fn contract_wrapper<C: IssuerWrapper>(
         &self,
         contract_id: ContractId,
     ) -> Result<C::Wrapper<ContractStateSnapshot>, Error> {
-        self.stock
-            .contract_wrapper::<C>(contract_id)
-            .map_err(Error::from)
+        let data = self.stock.contract_data(contract_id).map_err(Error::from)?;
+        let schema_id = data.schema().schema_id();
+        if schema_id != C::schema().schema_id() {
+            return Err(Error::UnknownRgbSchema {
+                schema_id: schema_id.to_string(),
+            });
+        }
+        Ok(C::Wrapper::with(data))
     }
 
     #[cfg_attr(not(feature = "esplora"), allow(dead_code))]

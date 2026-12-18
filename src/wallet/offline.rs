@@ -317,11 +317,20 @@ pub struct AssetUDA {
 }
 
 /// The media a contract references, in order: terms, then (UDA) token media and attachments.
+///
+/// A contract of a schema this version no longer knows (a BFA or IFA issued before RGB
+/// 0.11.2-rc.4) gives [`Error::UnknownRgbSchema`]: the schema wrappers panic on it.
 fn contract_attachments<S: ContractStateRead>(
     data: ContractData<S>,
     schema: AssetSchema,
-) -> Vec<Attachment> {
-    match schema {
+) -> Result<Vec<Attachment>, Error> {
+    let schema_id = data.schema().schema_id();
+    if AssetSchema::try_from(schema_id)? != schema {
+        return Err(Error::UnknownRgbSchema {
+            schema_id: schema_id.to_string(),
+        });
+    }
+    Ok(match schema {
         AssetSchema::Nia => NiaWrapper::with(data)
             .contract_terms()
             .media
@@ -353,7 +362,7 @@ fn contract_attachments<S: ContractStateRead>(
                 .chain(token_data.attachments.to_unconfined().into_values())
                 .collect()
         }
-    }
+    })
 }
 
 fn asset_media(
@@ -2467,10 +2476,7 @@ impl Wallet {
         valid_contract: &ValidContract,
         asset_schema: AssetSchema,
     ) -> Result<Vec<Attachment>, Error> {
-        Ok(contract_attachments(
-            runtime.consignment_data(valid_contract)?,
-            asset_schema,
-        ))
+        contract_attachments(runtime.consignment_data(valid_contract)?, asset_schema)
     }
 
     pub(crate) fn get_asset_token(
@@ -4312,7 +4318,7 @@ impl Wallet {
                 .contract_data(contract_id)
                 .map_err(Error::from)?,
             asset.schema,
-        );
+        )?;
         drop(runtime);
         let mut seen = HashSet::new();
         attachments.retain(|a| seen.insert(a.digest));
@@ -5972,17 +5978,17 @@ pub(crate) fn idb_key_for(wallet_dir: &Path) -> String {
 }
 
 /// Import the supported schemas that the stock does not know.
+///
+/// A stock can hold as many schemas as this version knows and still miss some: one saved before
+/// RGB 0.11.2-rc.4 holds the BFA and IFA schemas that rc.4 replaced.
 pub(crate) fn import_supported_schemas(
     runtime: &mut RgbRuntime,
     schemas: &[AssetSchema],
 ) -> Result<(), Error> {
-    let known_schemas = runtime.schemata()?;
-    if known_schemas.len() < NUM_KNOWN_SCHEMAS {
-        let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
-        for schema in schemas {
-            if !known.contains(&SchemaId::from(*schema)) {
-                schema.import_schema_definition(runtime)?;
-            }
+    let known: HashSet<_> = runtime.schemata()?.iter().map(|s| s.id).collect();
+    for schema in schemas {
+        if !known.contains(&SchemaId::from(*schema)) {
+            schema.import_schema_definition(runtime)?;
         }
     }
     Ok(())
