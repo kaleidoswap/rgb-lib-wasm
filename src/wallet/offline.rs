@@ -1740,13 +1740,21 @@ impl Wallet {
         if wallet_data.max_allocations_per_utxo == 0 {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
-        let key = idb_key_for(&PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint));
-        let snapshot = super::idb_store::load_snapshot(&key).await?;
+        let wallet_dir = PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint);
+        let key = idb_key_for(&wallet_dir);
+        // a wallet saved by 1.0.0-ks.9 or older is moved to its key
+        let (snapshot, legacy) = super::idb_store::load_wallet_snapshot(
+            &key,
+            &wallet_dir,
+            &[wallet_data.bitcoin_network],
+        )
+        .await?;
         let save = match &snapshot {
             Some(snapshot) => {
                 let stored = &snapshot.manifest;
                 stored.check_settings_unchanged(&wallet_data, &keys)?;
-                stored.max_allocations_per_utxo != wallet_data.max_allocations_per_utxo
+                legacy
+                    || stored.max_allocations_per_utxo != wallet_data.max_allocations_per_utxo
                     || stored.supported_schemas != wallet_data.supported_schemas
                     || stored.allow_reckless_schemas != wallet_data.allow_reckless_schemas
             }
@@ -1769,10 +1777,23 @@ impl Wallet {
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        let key = idb_key_for(&PathBuf::from(data_dir).join(master_fingerprint));
-        let snapshot = super::idb_store::load_snapshot(&key)
-            .await?
-            .ok_or(Error::InexistentWalletManifest { path: key })?;
+        let wallet_dir = PathBuf::from(data_dir).join(master_fingerprint);
+        let key = idb_key_for(&wallet_dir);
+        // a wallet saved by 1.0.0-ks.9 or older is moved to its key
+        let (snapshot, legacy) = super::idb_store::load_wallet_snapshot(
+            &key,
+            &wallet_dir,
+            &[
+                BitcoinNetwork::Mainnet,
+                BitcoinNetwork::Testnet,
+                BitcoinNetwork::Testnet4,
+                BitcoinNetwork::Signet,
+                BitcoinNetwork::Regtest,
+                BitcoinNetwork::SignetCustom,
+            ],
+        )
+        .await?;
+        let snapshot = snapshot.ok_or(Error::InexistentWalletManifest { path: key })?;
         if snapshot.manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
         }
@@ -1780,7 +1801,11 @@ impl Wallet {
             .manifest
             .clone()
             .into_parts(data_dir.to_string(), mnemonic.map(Zeroizing::new));
-        Self::build(wallet_data, keys)?.apply_snapshot(Some(snapshot))
+        let wallet = Self::build(wallet_data, keys)?.apply_snapshot(Some(snapshot))?;
+        if legacy {
+            wallet.flush().await?;
+        }
+        Ok(wallet)
     }
 
     fn apply_snapshot(
@@ -2085,8 +2110,16 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Return the inputs reserved by colored operations.
+    /// Return the outputs no operation may use: the inputs reserved by colored operations (see
+    /// [`Wallet::operation_reserved_outpoints`]) and the outputs reserved for pre-signed sales.
     pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(false));
+        Ok(reserved)
+    }
+
+    /// Return the inputs reserved by colored operations.
+    pub(crate) fn operation_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
         Ok(self
             .database
             .iter_reserved_txos()?
@@ -3585,7 +3618,11 @@ impl Wallet {
         Ok(psbt.to_string())
     }
 
-    fn _sign_psbt(&self, psbt: &mut Psbt, sign_options: Option<SignOptions>) -> Result<(), Error> {
+    pub(crate) fn _sign_psbt(
+        &self,
+        psbt: &mut Psbt,
+        sign_options: Option<SignOptions>,
+    ) -> Result<(), Error> {
         let sign_options = sign_options.unwrap_or_default();
         let [colored, vanilla] = &self.signers;
         self.bdk_wallet
@@ -4108,6 +4145,14 @@ impl Wallet {
         Ok(received_mints)
     }
 
+    /// Return the bytes of the media with the given hex `digest`, if the wallet has them.
+    pub fn get_media(&self, digest: &str) -> Option<Vec<u8>> {
+        self.media
+            .borrow()
+            .get(&digest.to_ascii_lowercase())
+            .cloned()
+    }
+
     /// Return the consignment of the transfer with this `idx` from
     /// [`list_transfers`](Wallet::list_transfers). In JS it is `Uint8Array | null`.
     ///
@@ -4379,11 +4424,33 @@ impl Wallet {
     pub fn get_asset_balance(&self, asset_id: String) -> Result<Balance, Error> {
         info!(self.logger, "Getting balance for asset '{}'...", asset_id);
         self.database.check_asset_exists(asset_id.clone())?;
-        let balance = self
-            .database
-            .get_asset_balance(asset_id, None, None, None, None, None);
+        let mut balance =
+            self.database
+                .get_asset_balance(asset_id.clone(), None, None, None, None, None)?;
+        // what an open instant offer (or the caller) holds cannot be sent
+        let listed: HashSet<Outpoint> = self
+            .presigned_reserved_outpoints(true)
+            .into_iter()
+            .collect();
+        if !listed.is_empty() {
+            let txos: Vec<DbTxo> = self
+                .database
+                .iter_txos()?
+                .into_iter()
+                .filter(|t| !t.spent && listed.contains(&t.outpoint()))
+                .collect();
+            let held: u64 = self
+                .database
+                .get_rgb_allocations(txos, None, None, None, None)?
+                .iter()
+                .flat_map(|u| u.rgb_allocations.iter())
+                .filter(|a| a.asset_id.as_deref() == Some(asset_id.as_str()) && a.settled())
+                .map(|a| a.assignment.main_amount())
+                .sum();
+            balance.spendable = balance.spendable.saturating_sub(held);
+        }
         info!(self.logger, "Get asset balance completed");
-        balance
+        Ok(balance)
     }
 
     /// Return the [`BtcBalance`] of the internal Bitcoin wallets.
@@ -4621,6 +4688,8 @@ impl Wallet {
                 WalletTransactionType::CreateUtxos => create_utxos_txids.push(tx.txid.clone()),
                 WalletTransactionType::Drain => drain_txids.push(tx.txid.clone()),
                 WalletTransactionType::SendBtc => send_btc_txids.push(tx.txid.clone()),
+                // the purchase also has a receive: listed as an RGB transfer TX below
+                WalletTransactionType::PresignedPurchase => {}
             }
         }
         let rgb_send_txids: Vec<String> = self
@@ -4654,7 +4723,12 @@ impl Wallet {
                     _ => None,
                 };
                 let (sent, received) = self.bdk_wallet.sent_and_received(&t.tx_node);
-                let fee = self.bdk_wallet.calculate_fee(&t.tx_node).unwrap();
+                // a TX spending another wallet's output (a pre-signed sale) has a fee only
+                // once that output is known to BDK
+                let fee = self
+                    .bdk_wallet
+                    .calculate_fee(&t.tx_node)
+                    .unwrap_or(BdkAmount::ZERO);
                 Transaction {
                     transaction_type,
                     txid,
@@ -4764,10 +4838,23 @@ impl Wallet {
                 }
             }
         } else {
-            match asset_transfer
-                .transition_type
-                .expect("outgoing asset transfers record their transition")
-            {
+            // psbt_op_record_batch stores outgoing HTLC transfers without a transition.
+            // Only infer a transfer for a matching operation, never for arbitrary missing data.
+            let transition = match asset_transfer.transition_type {
+                Some(transition) => transition,
+                None if self.database.has_psbt_op_for_batch(batch_transfer) => {
+                    TypeOfTransition::Transfer
+                }
+                None => {
+                    return Err(Error::Internal {
+                        details: format!(
+                            "missing transition for outgoing asset transfer {}",
+                            asset_transfer.idx
+                        ),
+                    });
+                }
+            };
+            match transition {
                 TypeOfTransition::Transfer
                 | TypeOfTransition::TransferInflation
                 | TypeOfTransition::TransferLink
@@ -5790,6 +5877,20 @@ impl Wallet {
         self._get_new_address(KeychainKind::External)
     }
 
+    /// Return a new address of the colored keychain, e.g. to pay an HTLC claim to: an RGB
+    /// allocation on it is tracked as the wallet's own, with no receive. Never reused.
+    pub fn get_colored_address(&mut self) -> Result<String, Error> {
+        let cp = self.checkpoint("get_colored_address");
+        let res = self._get_colored_address();
+        self.commit_queued(cp, res)
+    }
+
+    fn _get_colored_address(&mut self) -> Result<String, Error> {
+        let address = self._get_new_address(KeychainKind::External)?;
+        self.update_backup_info(false)?;
+        Ok(address.to_string())
+    }
+
     /// Return a new Bitcoin address from the vanilla wallet, or always the first one when
     /// `address_reuse_vanilla` is set.
     pub fn get_address(&mut self) -> Result<String, Error> {
@@ -6017,16 +6118,27 @@ impl Wallet {
     /// Restore wallet state from an IndexedDB snapshot.
     /// It refuses a snapshot of other fixed settings with [`Error::WalletSettingMismatch`].
     /// It changes nothing when it fails.
-    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
     pub(crate) fn restore_from_snapshot(
         &mut self,
         snapshot: super::idb_store::WalletSnapshot,
     ) -> Result<(), Error> {
+        self.restore_snapshot(snapshot, None)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
+    pub(super) fn restore_snapshot(
+        &mut self,
+        snapshot: super::idb_store::WalletSnapshot,
+        decoded_stock: Option<crate::utils::MemStock>,
+    ) -> Result<(), Error> {
         snapshot
             .manifest
             .check_settings_unchanged(&self.wallet_data, &self.keys)?;
-        let stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
-            .map_err(|details| Error::Internal { details })?;
+        let stock = match decoded_stock {
+            Some(stock) => stock,
+            None => super::idb_store::deserialize_stock(&snapshot.rgb_store)
+                .map_err(|details| Error::Internal { details })?,
+        };
         let mut runtime = RgbRuntime::default();
         runtime.stock = stock;
         import_supported_schemas(&mut runtime, &self.wallet_data.supported_schemas)?;
@@ -6262,6 +6374,8 @@ pub struct AssignmentsCollection {
     /// Fungible assignments
     pub fungible: u64,
     /// Non-fungible assignments
+    // the name in the data saved by 1.0.0-ks.9 and older
+    #[serde(alias = "non_fungible")]
     pub non_fungible: bool,
     /// Inflation assignments
     pub inflation: u64,

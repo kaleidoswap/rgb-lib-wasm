@@ -7,10 +7,16 @@ use std::collections::HashMap;
 use std::panic;
 use wasm_bindgen::prelude::*;
 
+use std::str::FromStr;
+
+use rgb_lib_wasm::bitcoin::{OutPoint, psbt::Psbt};
 use rgb_lib_wasm::wallet::Wallet;
+use rgb_lib_wasm::wallet::rust_only::{
+    AssetColoringInfo, ColoringInfo, ExpectedTransfer, PsbtOpExpiry,
+};
 use rgb_lib_wasm::wallet::{
-    Online, OnlineOptions, Recipient, RefreshFilter, RefreshResult, SinglesigKeys, SyncOptions,
-    WalletData,
+    Online, OnlineOptions, Outpoint, Recipient, RefreshFilter, RefreshResult, SinglesigKeys,
+    SyncOptions, Utxo, WalletData,
 };
 
 /// Serialize to JsValue: 64-bit numbers as BigInt, maps as objects, a missing value as null.
@@ -437,6 +443,30 @@ pub struct WasmWallet {
     inner: RefCell<Wallet>,
 }
 
+/// The bytes of a media argument: a `Uint8Array`, or the fork's `{ bytes, mime }` (`MediaInput`),
+/// whose `mime` is ignored as the wallet reads the MIME type from the bytes.
+fn media_bytes(value: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
+    let bytes = if value.is_instance_of::<js_sys::Uint8Array>() {
+        value.clone()
+    } else {
+        js_sys::Reflect::get(value, &"bytes".into())?
+    };
+    if !bytes.is_instance_of::<js_sys::Uint8Array>() {
+        return Err(arg_err(format!(
+            "Invalid {what}: expected a Uint8Array or {{ bytes: Uint8Array, mime }}"
+        )));
+    }
+    Ok(js_sys::Uint8Array::from(bytes).to_vec())
+}
+
+/// [`media_bytes`] of an optional media: `null` or `undefined` is none.
+fn opt_media_bytes(value: &JsValue, what: &str) -> Result<Option<Vec<u8>>, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    media_bytes(value, what).map(Some)
+}
+
 #[wasm_bindgen(js_class = "Wallet")]
 impl WasmWallet {
     /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
@@ -538,7 +568,8 @@ impl WasmWallet {
 
     /// Issue a new CFA (Collectible Fungible Asset).
     ///
-    /// `amounts` is a JS array of u64 values. `media` holds the bytes of the asset media.
+    /// `amounts` is a JS array of u64 values. `media` holds the bytes of the asset media, as a
+    /// `Uint8Array` or, as the fork took them, `{ bytes, mime }`.
     #[wasm_bindgen(js_name = "issueAssetCfa", unchecked_return_type = "AssetCFA")]
     pub fn issue_asset_cfa(
         &self,
@@ -546,27 +577,23 @@ impl WasmWallet {
         details: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
-        media: Option<js_sys::Uint8Array>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | MediaInput | null")] media: JsValue,
     ) -> Result<JsValue, JsValue> {
         let precision: u8 = from_js(precision, "precision")?;
         let amounts: Vec<u64> = from_js(amounts, "amounts array")?;
+        let media = opt_media_bytes(&media, "media")?;
         let asset = self
             .inner
             .borrow()
-            .issue_asset_cfa(
-                name.to_string(),
-                details,
-                precision,
-                amounts,
-                media.map(|m| m.to_vec()),
-            )
+            .issue_asset_cfa(name.to_string(), details, precision, amounts, media)
             .map_err(js_err)?;
         to_js(&asset)
     }
 
     /// Issue a new UDA (Unique Digital Asset).
     ///
-    /// `media` holds the bytes of the token media. `attachments` holds at most 20 more media.
+    /// `media` holds the bytes of the token media. `attachments` holds at most 20 more media. Each
+    /// is a `Uint8Array` or, as the fork took them, `{ bytes, mime }`.
     #[wasm_bindgen(js_name = "issueAssetUda", unchecked_return_type = "AssetUDA")]
     pub fn issue_asset_uda(
         &self,
@@ -574,10 +601,20 @@ impl WasmWallet {
         name: &str,
         details: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
-        media: Option<js_sys::Uint8Array>,
-        attachments: Vec<js_sys::Uint8Array>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | MediaInput | null")] media: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "(Uint8Array | MediaInput)[]")] attachments: JsValue,
     ) -> Result<JsValue, JsValue> {
         let precision: u8 = from_js(precision, "precision")?;
+        let media = opt_media_bytes(&media, "media")?;
+        if !js_sys::Array::is_array(&attachments) {
+            return Err(arg_err(
+                "Invalid attachments: expected an array".to_string(),
+            ));
+        }
+        let attachments = js_sys::Array::from(&attachments)
+            .iter()
+            .map(|a| media_bytes(&a, "an attachment"))
+            .collect::<Result<Vec<_>, JsValue>>()?;
         let asset = self
             .inner
             .borrow()
@@ -586,11 +623,21 @@ impl WasmWallet {
                 name.to_string(),
                 details,
                 precision,
-                media.map(|m| m.to_vec()),
-                attachments.iter().map(|a| a.to_vec()).collect(),
+                media,
+                attachments,
             )
             .map_err(js_err)?;
         to_js(&asset)
+    }
+
+    /// Return the bytes of the media with the given hex digest, or `null` if the wallet does not
+    /// have them (fork extra: the browser has no media files to read).
+    #[wasm_bindgen(js_name = "getMedia", unchecked_return_type = "Uint8Array | null")]
+    pub fn get_media(&self, digest: &str) -> JsValue {
+        match self.inner.borrow().get_media(digest) {
+            Some(bytes) => js_sys::Uint8Array::from(&bytes[..]).into(),
+            None => JsValue::NULL,
+        }
     }
 
     /// Issue a new IFA (Inflatable Fungible Asset).
@@ -815,6 +862,27 @@ impl WasmWallet {
         )
         .await?;
         to_js(&unspents)
+    }
+
+    /// List the vanilla (uncolored) wallet's unspent outputs. Syncs first unless `skipSync` is
+    /// true; `minConfirmations` above 0 drops outputs with fewer confirmations.
+    #[wasm_bindgen(js_name = "listUnspentsVanilla", unchecked_return_type = "Utxo[]")]
+    pub async fn list_unspents_vanilla(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        #[wasm_bindgen(js_name = "skipSync")] skip_sync: bool,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
+        let online = from_js::<Online>(online, "Online object")?;
+        let mut wallet = self.inner.borrow_mut();
+        let unspents = abortable(
+            signal,
+            wallet.list_unspents_vanilla(online, min_confirmations, skip_sync),
+        )
+        .await?;
+        let utxos: Vec<Utxo> = unspents.into_iter().map(Into::into).collect();
+        to_js(&utxos)
     }
 
     /// List Bitcoin transactions. Syncs first unless `skipSync` is true.
@@ -1076,6 +1144,15 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "getAddress")]
     pub fn get_address(&self) -> Result<String, JsValue> {
         self.inner.borrow_mut().get_address().map_err(js_err)
+    }
+
+    /// Return a new address of the colored keychain, e.g. to pay an HTLC claim to.
+    #[wasm_bindgen(js_name = "getColoredAddress")]
+    pub fn get_colored_address(&self) -> Result<String, JsValue> {
+        self.inner
+            .borrow_mut()
+            .get_colored_address()
+            .map_err(js_err)
     }
 
     /// Delete failed transfers. Returns true if any were deleted.
@@ -2132,6 +2209,322 @@ impl WasmWallet {
     }
 }
 
+/// JS shape of a contract's [`AssetColoringInfo`]: `outputMap` maps a vout to an amount.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsAssetColoringInfo {
+    output_map: HashMap<String, u64>,
+    static_blinding: Option<u64>,
+}
+
+/// JS shape of [`ColoringInfo`]: `assetInfoMap` maps an asset ID to its coloring.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsColoringInfo {
+    asset_info_map: HashMap<String, JsAssetColoringInfo>,
+    static_blinding: Option<u64>,
+    nonce: Option<u64>,
+}
+
+impl TryFrom<JsColoringInfo> for ColoringInfo {
+    type Error = JsValue;
+
+    fn try_from(info: JsColoringInfo) -> Result<Self, JsValue> {
+        let mut asset_info_map = HashMap::new();
+        for (asset_id, asset_info) in info.asset_info_map {
+            let contract_id = rgb_lib_wasm::ContractId::from_str(&asset_id)
+                .map_err(|_| arg_err(format!("Invalid asset ID: {asset_id}")))?;
+            let mut output_map = HashMap::new();
+            for (vout, amount) in asset_info.output_map {
+                let vout: u32 = vout
+                    .parse()
+                    .map_err(|_| arg_err(format!("Invalid vout: {vout}")))?;
+                output_map.insert(vout, amount);
+            }
+            asset_info_map.insert(
+                contract_id,
+                AssetColoringInfo {
+                    output_map,
+                    static_blinding: asset_info.static_blinding,
+                },
+            );
+        }
+        Ok(ColoringInfo {
+            asset_info_map,
+            static_blinding: info.static_blinding,
+            nonce: info.nonce,
+        })
+    }
+}
+
+/// An accepted HTLC lock: the consignment (strict-encoded, hex) and what it assigns to the lock.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsAcceptedTransfer {
+    consignment: String,
+    assignments: Vec<rgb_lib_wasm::Assignment>,
+}
+
+fn consignment_to_hex(consignment: &rgb_lib_wasm::RgbTransfer) -> Result<String, JsValue> {
+    use rgb_lib_wasm::FileContent;
+    use rgb_lib_wasm::bitcoin::hex::DisplayHex;
+    let mut bytes = vec![];
+    consignment
+        .save(&mut bytes)
+        .map_err(|e| JsValue::from_str(&format!("Cannot encode the consignment: {e}")))?;
+    Ok(bytes.to_lower_hex_string())
+}
+
+fn outpoint_from_js(value: JsValue, what: &str) -> Result<Outpoint, JsValue> {
+    from_js(value, what)
+}
+
+/// HTLC claims and refunds: the lock's consignment is exchanged out of band, and a spend of the
+/// lock is colored and journaled as a PSBT operation.
+#[wasm_bindgen(js_class = "Wallet")]
+impl WasmWallet {
+    /// Accept an HTLC lock consignment (base64) received out of band, whose witness output
+    /// `txid:vout` must pay `witnessRecipientId` with at least `minConfirmations`, if it matches
+    /// `expected` (`{ assetId, assetSchema: "Nia", assignment: { Fungible: n } }`). Registers the
+    /// asset if the wallet does not know it. `blinding` is a decimal string, a BigInt or a safe
+    /// Number. Returns `{ consignment: <hex>, assignments }`. Rejects with
+    /// "Insufficient confirmations: ..." while the witness is too shallow.
+    #[wasm_bindgen(
+        js_name = "acceptHtlcConsignment",
+        unchecked_return_type = "AcceptedHtlcLock"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_htlc_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        consignment: String,
+        txid: String,
+        vout: u32,
+        #[wasm_bindgen(js_name = "witnessRecipientId")] witness_recipient_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] blinding: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "ExpectedTransfer")] expected: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let blinding = js_to_amount(blinding, "blinding")?;
+        let expected: ExpectedTransfer = from_js(expected, "expected transfer")?;
+        let mut wallet = self.inner.borrow_mut();
+        let (consignment, assignments) = wallet
+            .accept_htlc_consignment(
+                online,
+                &consignment,
+                txid,
+                vout,
+                witness_recipient_id,
+                blinding,
+                min_confirmations,
+                expected,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&JsAcceptedTransfer {
+            consignment: consignment_to_hex(&consignment)?,
+            assignments,
+        })
+    }
+
+    /// An out-of-band send (a donation `send` whose recipients name no transport endpoint) of
+    /// `assetId` committed by `txid`: `{ consignment, txid, recipients: [{ recipientId, vout }] }`,
+    /// consignment base64, to hand to the counterparty.
+    #[wasm_bindgen(
+        js_name = "getOutOfBandTransfer",
+        unchecked_return_type = "OutOfBandTransfer"
+    )]
+    pub fn get_out_of_band_transfer(
+        &self,
+        txid: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let transfer = self
+            .inner
+            .borrow()
+            .get_out_of_band_transfer(&txid, &asset_id)
+            .map_err(js_err)?;
+        to_js(&transfer)
+    }
+
+    /// The base64 consignment of an out-of-band send, see `getOutOfBandTransfer`.
+    #[wasm_bindgen(js_name = "getOutOfBandConsignment")]
+    pub fn get_out_of_band_consignment(
+        &self,
+        txid: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .borrow()
+            .get_out_of_band_consignment(&txid, &asset_id)
+            .map_err(js_err)
+    }
+
+    /// Color an externally built PSBT (base64) spending `inputOutpoints` (`[{ txid, vout }]`,
+    /// possibly not this wallet's, e.g. an HTLC) and store the operation. `outputMap` keys in
+    /// `coloringInfo` are final vouts: the PSBT must already carry its OP_RETURN (first next to
+    /// a P2TR output). `expiry` is `"default"` (also when omitted), `"never"` or `{ at: <unix> }`.
+    /// Returns `{ operationId, coloredPsbt, allocations }`.
+    #[wasm_bindgen(
+        js_name = "psbtOpPrepare",
+        unchecked_return_type = "PsbtOpPrepareResult"
+    )]
+    pub async fn psbt_op_prepare(
+        &self,
+        psbt: String,
+        #[wasm_bindgen(js_name = "coloringInfo", unchecked_param_type = "ColoringInfoInput")]
+        coloring_info: JsValue,
+        #[wasm_bindgen(js_name = "inputOutpoints", unchecked_param_type = "Outpoint[]")]
+        input_outpoints: JsValue,
+        #[wasm_bindgen(js_name = "minConfirmations")] min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "PsbtOpExpiry | null | undefined")] expiry: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let mut psbt = Psbt::from_str(&psbt).map_err(|e| arg_err(format!("Invalid PSBT: {e}")))?;
+        let coloring_info: JsColoringInfo = from_js(coloring_info, "coloring info")?;
+        let input_outpoints: Vec<Outpoint> = from_js(input_outpoints, "outpoints")?;
+        let input_outpoints = input_outpoints
+            .into_iter()
+            .map(|o| {
+                OutPoint::from_str(&o.to_string())
+                    .map_err(|e| arg_err(format!("Invalid outpoint: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let expiry: PsbtOpExpiry = if expiry.is_undefined() || expiry.is_null() {
+            PsbtOpExpiry::Default
+        } else {
+            from_js(expiry, "expiry")?
+        };
+        let wallet = self.inner.borrow();
+        let result = wallet
+            .psbt_op_prepare_with_expiry(
+                &mut psbt,
+                coloring_info.try_into()?,
+                input_outpoints,
+                min_confirmations,
+                expiry,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&result)
+    }
+
+    /// Record that the operation's transaction is about to be broadcast. Await it before
+    /// broadcasting.
+    #[wasm_bindgen(js_name = "psbtOpMarkBroadcast")]
+    pub async fn psbt_op_mark_broadcast(
+        &self,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let wallet = self.inner.borrow();
+        wallet
+            .psbt_op_mark_broadcast(&operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Consume a prepared operation into the RGB stash once the indexer sees its transaction.
+    #[wasm_bindgen(js_name = "psbtOpApply")]
+    pub async fn psbt_op_apply(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .psbt_op_apply(online, &operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Abort a prepared operation whose transaction never reached the network.
+    #[wasm_bindgen(js_name = "psbtOpAbort")]
+    pub async fn psbt_op_abort(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<(), JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .psbt_op_abort(online, &operation_id)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Find a stored operation by its transaction ID. Returns
+    /// `{ operationId, coloredPsbt, status, broadcast, txid, allocations }`.
+    #[wasm_bindgen(js_name = "psbtOpByTxid", unchecked_return_type = "PsbtOperation")]
+    pub fn psbt_op_by_txid(&self, txid: String) -> Result<JsValue, JsValue> {
+        let op = self.inner.borrow().psbt_op_by_txid(&txid).map_err(js_err)?;
+        to_js(&op)
+    }
+
+    /// List the stored operations spending `outpoint` (`{ txid, vout }`), oldest first.
+    #[wasm_bindgen(js_name = "psbtOpsSpending", unchecked_return_type = "PsbtOperation[]")]
+    pub fn psbt_ops_spending(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Outpoint")] outpoint: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let outpoint = outpoint_from_js(outpoint, "outpoint")?;
+        let ops = self
+            .inner
+            .borrow()
+            .psbt_ops_spending(outpoint)
+            .map_err(js_err)?;
+        to_js(&ops)
+    }
+
+    /// Hand an applied operation's consignment for `assetId` to the pending receive it pays.
+    #[wasm_bindgen(
+        js_name = "psbtOpProvideReceiveConsignment",
+        unchecked_return_type = "RefreshResult"
+    )]
+    pub async fn psbt_op_provide_receive_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let result = wallet
+            .psbt_op_provide_receive_consignment(online, &operation_id, &asset_id)
+            .await
+            .map_err(js_err)?;
+        to_js(&result)
+    }
+
+    /// Reconcile an operation with its batch transfer and return its status
+    /// (`"prepared"`, `"applied"`, `"failed"` or `"settled"`).
+    #[wasm_bindgen(
+        js_name = "psbtOpReconcile",
+        unchecked_return_type = "PsbtOperationStatus"
+    )]
+    pub fn psbt_op_reconcile(
+        &self,
+        #[wasm_bindgen(js_name = "operationId")] operation_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let status = self
+            .inner
+            .borrow()
+            .psbt_op_reconcile(&operation_id)
+            .map_err(js_err)?;
+        to_js(&status)
+    }
+}
+
+/// The output script (hex) a witness `recipientId` pays to, or `null` for a blinded one.
+#[wasm_bindgen(js_name = "scriptBufFromRecipientId")]
+pub fn script_buf_from_recipient_id(
+    #[wasm_bindgen(js_name = "recipientId")] recipient_id: &str,
+) -> Result<Option<String>, JsValue> {
+    rgb_lib_wasm::no_wallet::script_buf_from_recipient_id(recipient_id.to_string())
+        .map(|script| script.map(|s| s.to_hex_string()))
+        .map_err(js_err)
+}
+
 /// An RGB invoice parsed from a string. Exposes structured invoice data to JavaScript.
 #[wasm_bindgen(js_name = "Invoice")]
 pub struct WasmInvoice {
@@ -2236,6 +2629,21 @@ impl WasmAddress {
         rgb_lib_wasm::wallet::Address::new(address_string.to_string(), network).map_err(js_err)?;
         Ok(WasmAddress {})
     }
+}
+
+/// The witness recipient ID of an output script (hex) on `bitcoinNetwork`.
+#[wasm_bindgen(js_name = "recipientIdFromScriptBuf")]
+pub fn recipient_id_from_script_buf(
+    #[wasm_bindgen(js_name = "scriptHex")] script_hex: &str,
+    #[wasm_bindgen(js_name = "bitcoinNetwork", unchecked_param_type = "BitcoinNetwork")]
+    bitcoin_network: &str,
+) -> Result<String, JsValue> {
+    let network = js_to_network(bitcoin_network)?;
+    let script = rgb_lib_wasm::bitcoin::ScriptBuf::from_hex(script_hex)
+        .map_err(|e| arg_err(format!("Invalid script: {e}")))?;
+    Ok(rgb_lib_wasm::no_wallet::recipient_id_from_script_buf(
+        script, network,
+    ))
 }
 
 /// Check whether the provided URL points to a valid RGB proxy server.
@@ -2406,6 +2814,539 @@ pub fn inspect_fascia(
     let js = to_js(&inspection)?;
     set_close_method(&js, &inspection.close_method)?;
     Ok(js)
+}
+
+#[wasm_bindgen(typescript_custom_section)]
+const PRESIGNED_TS: &'static str = r#"
+export type PresignedOfferStatus = "Open" | "Cancelling" | "Sold" | "Cancelled";
+
+/** A pre-signed sale (instant offer) listed by this wallet, with its listing package. */
+export interface PresignedOffer {
+    /** The seller's output, "txid:vout" */
+    sellerOutpoint: string;
+    assetId: string;
+    amount: number | bigint;
+    priceSats: number | bigint;
+    /** Sats on the seller's output, returned to it in the payout */
+    sellerSats: number | bigint;
+    /** Payout output script, hex */
+    payoutScript: string;
+    /** priceSats + sellerSats */
+    payoutSats: number | bigint;
+    /** TXID of the template TX the consignment names */
+    templateTxid: string;
+    /** Template PSBT (base64), seller input 1 signed SIGHASH_SINGLE|ANYONECANPAY */
+    psbt: string;
+    /** Consignment of the template TX, base64 */
+    consignment: string;
+    /** The asset's media files, base64 by hex SHA-256 digest (pass to presignedBuyBegin) */
+    media: Record<string, string>;
+    /** UTC unix seconds */
+    createdAt: number;
+    status: PresignedOfferStatus;
+    /** TXID of the confirmed TX that spent the seller's output */
+    spendingTxid?: string | null;
+}
+
+/** What a listing's template says, after its checks. */
+export interface PresignedInfo {
+    sellerOutpoint: string;
+    sellerSats: number | bigint;
+    sellerScript: string;
+    payoutScript: string;
+    payoutSats: number | bigint;
+    priceSats: number | bigint;
+    commitmentScript: string;
+    templateTxid: string;
+}
+
+/** A coin the buyer pays with. */
+export interface PresignedInput {
+    /** "txid:vout" */
+    outpoint: string;
+    sats: number | bigint;
+    /** Output script, hex */
+    script: string;
+    /** Previous TX, hex (needed to sign a non-taproot input) */
+    tx?: string | null;
+}
+
+/** An output the buyer adds after the seal (a market fee, its change). */
+export interface PresignedOutput {
+    /** Output script, hex */
+    script: string;
+    sats: number | bigint;
+}
+
+/** What a valid purchase consignment gives the buyer. */
+export interface PresignedConsignmentInfo {
+    assetId: string;
+    amount: number | bigint;
+    txid: string;
+    warnings: string[];
+}
+
+/** The buyer's unsigned purchase, from presignedBuyBegin. */
+export interface PresignedBuy {
+    /** Unsigned PSBT (base64): sign it, then call presignedBuyEnd */
+    psbt: string;
+    txid: string;
+    priceSats: number | bigint;
+    payoutScript: string;
+    feeSats: number | bigint;
+    /** This wallet's inputs minus its outputs (seal, change) */
+    netSpendSats: number | bigint;
+}
+
+/** What acceptPresignedReceive did. */
+export interface PresignedReceive {
+    batchTransferIdx: number;
+    /** "WaitingConfirmations" when accepted, "WaitingSafeHeight" while the history bought is not
+     *  at the safe height (not broadcast: accept again later), "Failed" when refused */
+    status: string;
+    txid: string;
+    broadcast: boolean;
+}
+"#;
+
+fn js_to_amount(value: JsValue, what: &str) -> Result<u64, JsValue> {
+    match value.as_string() {
+        Some(s) => s.parse::<u64>().map_err(|e| e.to_string()),
+        None => serde_wasm_bindgen::from_value::<u64>(value).map_err(|e| e.to_string()),
+    }
+    .map_err(|e| JsValue::from_str(&format!("Invalid {what}: {e}")))
+}
+
+fn js_to_strings(value: JsValue, what: &str) -> Result<Vec<String>, JsValue> {
+    serde_wasm_bindgen::from_value(value)
+        .map_err(|e| JsValue::from_str(&format!("Invalid {what}: {e}")))
+}
+
+fn js_to_online(value: JsValue) -> Result<Online, JsValue> {
+    serde_wasm_bindgen::from_value(value)
+        .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))
+}
+
+/// Pre-signed sales ("instant offers").
+#[wasm_bindgen(js_class = "Wallet")]
+impl WasmWallet {
+    /// List `amount` of the NIA asset `assetId` held on `outpoint` ("txid:vout") for `priceSats`,
+    /// paid to `payoutScript` (hex) with the output's own sats. The output must hold exactly that
+    /// amount of that asset and nothing else, settled and confirmed. Signs the template and keeps
+    /// the output out of sends, change and receives. Nothing is broadcast.
+    #[wasm_bindgen(js_name = "presignSale", unchecked_return_type = "PresignedOffer")]
+    pub async fn presign_sale(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+        outpoint: String,
+        #[wasm_bindgen(js_name = "payoutScript")] payout_script: String,
+        #[wasm_bindgen(
+            js_name = "priceSats",
+            unchecked_param_type = "number | bigint | string"
+        )]
+        price_sats: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let amount = js_to_amount(amount, "amount")?;
+        let price_sats = js_to_amount(price_sats, "price")?;
+        let mut wallet = self.inner.borrow_mut();
+        let offer = wallet
+            .presign_sale(
+                online,
+                asset_id,
+                amount,
+                outpoint,
+                payout_script,
+                price_sats,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&offer)
+    }
+
+    /// Check the live offers against the chain: an offer whose output a confirmed TX spent becomes
+    /// "Sold" (the TX pays the signed payout) or "Cancelled", and the output leaves the balance.
+    /// Returns the offers that changed.
+    #[wasm_bindgen(
+        js_name = "syncPresignedOffers",
+        unchecked_return_type = "PresignedOffer[]"
+    )]
+    pub async fn sync_presigned_offers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let changed = wallet.sync_presigned_offers(online).await.map_err(js_err)?;
+        to_js(&changed)
+    }
+
+    /// Import the asset of a consignment (a pre-signed listing's) whose TX `txid` is not
+    /// broadcast yet, so a receive of it can be made before buying.
+    #[wasm_bindgen(js_name = "saveNewAsset")]
+    pub async fn save_new_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
+        txid: String,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<(), JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let consignment =
+            <rgb_lib_wasm::RgbTransfer as rgb_lib_wasm::FileContent>::load(&consignment[..])
+                .map_err(|_| js_err(rgb_lib_wasm::Error::InvalidConsignment))?;
+        let wallet = self.inner.borrow();
+        abortable(signal, wallet.save_new_asset(online, consignment, txid)).await
+    }
+
+    /// Restore, into this wallet, an encrypted backup made by `backup` of the same wallet.
+    #[wasm_bindgen(js_name = "restoreBackupInto")]
+    pub async fn restore_backup_into(
+        &self,
+        #[wasm_bindgen(js_name = "backupBytes", unchecked_param_type = "Uint8Array")]
+        backup_bytes: Vec<u8>,
+        password: String,
+    ) -> Result<(), JsValue> {
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .restore_backup_into(&backup_bytes, &password)
+            .await
+            .map_err(js_err)
+    }
+
+    /// Mark the reserved output `outpoint` spent once a confirmed TX spent it (settling its offer
+    /// and dropping its reservation). Returns `false` while it is unspent or spent only by an
+    /// unconfirmed TX.
+    #[wasm_bindgen(js_name = "markOutpointSpent")]
+    pub async fn mark_outpoint_spent(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        outpoint: String,
+    ) -> Result<bool, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        wallet
+            .mark_outpoint_spent(online, outpoint)
+            .await
+            .map_err(js_err)
+    }
+
+    /// The pre-signed sales this wallet listed, newest first.
+    #[wasm_bindgen(
+        js_name = "listPresignedOffers",
+        unchecked_return_type = "PresignedOffer[]"
+    )]
+    pub fn list_presigned_offers(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.borrow().list_presigned_offers())
+    }
+
+    /// The pre-signed sale of the output `sellerOutpoint`, or `undefined`.
+    #[wasm_bindgen(
+        js_name = "getPresignedOffer",
+        unchecked_return_type = "PresignedOffer | undefined"
+    )]
+    pub fn get_presigned_offer(
+        &self,
+        #[wasm_bindgen(js_name = "sellerOutpoint")] seller_outpoint: String,
+    ) -> Result<JsValue, JsValue> {
+        match self.inner.borrow().get_presigned_offer(seller_outpoint) {
+            Some(offer) => to_js(&offer),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
+
+    /// Ask to cancel an open offer: the next send of the asset may spend its output (send the
+    /// tokens to this wallet). A buyer can still take the offer until that send confirms.
+    #[wasm_bindgen(
+        js_name = "cancelPresignedOffer",
+        unchecked_return_type = "PresignedOffer"
+    )]
+    pub fn cancel_presigned_offer(
+        &self,
+        #[wasm_bindgen(js_name = "sellerOutpoint")] seller_outpoint: String,
+    ) -> Result<JsValue, JsValue> {
+        let offer = self
+            .inner
+            .borrow()
+            .cancel_presigned_offer(seller_outpoint)
+            .map_err(js_err)?;
+        to_js(&offer)
+    }
+
+    /// Reserve these outputs ("txid:vout") besides those of live offers, replacing the outputs
+    /// set before. Saved with the wallet.
+    #[wasm_bindgen(js_name = "setReservedOutpoints")]
+    pub fn set_reserved_outpoints(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string[]")] outpoints: JsValue,
+    ) -> Result<(), JsValue> {
+        let outpoints = js_to_strings(outpoints, "outpoints")?;
+        self.inner
+            .borrow()
+            .set_reserved_outpoints(outpoints)
+            .map_err(js_err)
+    }
+
+    /// The outputs no send, change or receive may use: those of live offers and the reserved ones.
+    #[wasm_bindgen(js_name = "reservedOutpoints", unchecked_return_type = "string[]")]
+    pub fn reserved_outpoints(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.borrow().reserved_outpoints())
+    }
+
+    /// Mark these witness receives (recipient IDs) as receives of pre-signed purchases, replacing
+    /// the list set before: their seal was made by the seller, so any blinding matches, and their
+    /// consignment comes only from `acceptPresignedReceive`. Saved with the wallet.
+    #[wasm_bindgen(js_name = "setPresignedReceives")]
+    pub fn set_presigned_receives(
+        &self,
+        #[wasm_bindgen(js_name = "recipientIds", unchecked_param_type = "string[]")] recipient_ids: JsValue,
+    ) -> Result<(), JsValue> {
+        let ids = js_to_strings(recipient_ids, "recipient IDs")?;
+        self.inner
+            .borrow()
+            .set_presigned_receives(ids)
+            .map_err(js_err)
+    }
+
+    /// The recipient IDs of the receives of pre-signed purchases.
+    #[wasm_bindgen(js_name = "presignedReceives", unchecked_return_type = "string[]")]
+    pub fn presigned_receives(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.borrow().presigned_receives())
+    }
+
+    /// `presignedListingInfo`, also refusing a listing whose seller output is this wallet's.
+    #[wasm_bindgen(
+        js_name = "checkPresignedListing",
+        unchecked_return_type = "PresignedInfo"
+    )]
+    pub fn check_presigned_listing(&self, psbt: String) -> Result<JsValue, JsValue> {
+        let info = self
+            .inner
+            .borrow()
+            .check_presigned_listing(psbt)
+            .map_err(js_err)?;
+        to_js(&info)
+    }
+
+    /// Begin buying a pre-signed listing: run the buyer's checks (listing, seller output not this
+    /// wallet's and unspent, consignment re-bound to the purchase TX valid for `assetId` and
+    /// exactly `amount` on the seal) and build the purchase PSBT, paid from the vanilla coins at
+    /// `feeRate`. `recipientId` is a witness receive of this wallet for that asset and amount.
+    /// `outputs` go after the seal (a market fee). `media`: the listing's media files, checked
+    /// against the asset's contract. The coins stay reserved until `presignedBuyEnd`, or
+    /// `abortPendingVanillaTx(txid)` when the user declines. Sign the PSBT, then call
+    /// `presignedBuyEnd`.
+    #[wasm_bindgen(js_name = "presignedBuyBegin", unchecked_return_type = "PresignedBuy")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn presigned_buy_begin(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        template: String,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+        #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
+        #[wasm_bindgen(js_name = "feeRate")] fee_rate: u64,
+        #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Record<string, string> | undefined")] media: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let amount = js_to_amount(amount, "amount")?;
+        let outputs: Vec<rgb_lib_wasm::wallet::presigned::PresignedOutput> =
+            if outputs.is_undefined() || outputs.is_null() {
+                vec![]
+            } else {
+                serde_wasm_bindgen::from_value(outputs)
+                    .map_err(|e| JsValue::from_str(&format!("Invalid outputs: {e}")))?
+            };
+        let media: std::collections::BTreeMap<String, String> =
+            if media.is_undefined() || media.is_null() {
+                Default::default()
+            } else {
+                serde_wasm_bindgen::from_value(media)
+                    .map_err(|e| JsValue::from_str(&format!("Invalid media: {e}")))?
+            };
+        let mut wallet = self.inner.borrow_mut();
+        let buy = wallet
+            .presigned_buy_begin(
+                online,
+                template,
+                consignment,
+                asset_id,
+                amount,
+                recipient_id,
+                fee_rate,
+                outputs,
+                media,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&buy)
+    }
+
+    /// End buying a pre-signed listing: check the signed PSBT against the listing, re-bind the
+    /// consignment to its TX and accept it like `acceptPresignedReceive` (validated, saved, then
+    /// broadcast with `broadcast` once the history bought is at the safe height).
+    #[wasm_bindgen(
+        js_name = "presignedBuyEnd",
+        unchecked_return_type = "PresignedReceive"
+    )]
+    pub async fn presigned_buy_end(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "signedPsbt")] signed_psbt: String,
+        template: String,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
+        broadcast: bool,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let res = wallet
+            .presigned_buy_end(
+                online,
+                signed_psbt,
+                template,
+                consignment,
+                recipient_id,
+                broadcast,
+            )
+            .await
+            .map_err(js_err)?;
+        to_js(&res)
+    }
+
+    /// Accept the consignment of a pre-signed purchase (the listing's, re-bound to the signed
+    /// final TX) for the witness receive `recipientId` (for the asset and amount bought): it is
+    /// validated now; a valid one is saved and, with `broadcast`, the TX is broadcast. While the
+    /// history bought is not at the safe height the receive is `WaitingSafeHeight` and the TX is
+    /// not broadcast: call again with the same consignment later.
+    #[wasm_bindgen(
+        js_name = "acceptPresignedReceive",
+        unchecked_return_type = "PresignedReceive"
+    )]
+    pub async fn accept_presigned_receive(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
+        broadcast: bool,
+    ) -> Result<JsValue, JsValue> {
+        let online = js_to_online(online)?;
+        let mut wallet = self.inner.borrow_mut();
+        let res = wallet
+            .accept_presigned_receive(online, recipient_id, consignment, broadcast)
+            .await
+            .map_err(js_err)?;
+        to_js(&res)
+    }
+}
+
+/// Read and check a pre-signed listing's template PSBT (base64): layout, version, lock time and
+/// the seller's SIGHASH_SINGLE|ANYONECANPAY signature.
+#[wasm_bindgen(
+    js_name = "presignedListingInfo",
+    unchecked_return_type = "PresignedInfo"
+)]
+pub fn presigned_listing_info(psbt: &str) -> Result<JsValue, JsValue> {
+    let info = rgb_lib_wasm::wallet::presigned::presigned_listing_info(psbt).map_err(js_err)?;
+    to_js(&info)
+}
+
+/// The buyer's unsigned PSBT for a listing: `inputs[0]` in place of the placeholder, the seller's
+/// signed input 1 and outputs 0-1 unchanged, the seal (output 2, 330 sats) paid to `sealScript`
+/// (hex, P2TR), then the other inputs and `outputs` in order.
+#[wasm_bindgen(js_name = "presignedBuyPsbt")]
+pub fn presigned_buy_psbt(
+    template: &str,
+    #[wasm_bindgen(unchecked_param_type = "PresignedInput[]")] inputs: JsValue,
+    #[wasm_bindgen(js_name = "sealScript")] seal_script: &str,
+    #[wasm_bindgen(unchecked_param_type = "PresignedOutput[]")] outputs: JsValue,
+    #[wasm_bindgen(js_name = "sellerTx")] seller_tx: Option<String>,
+) -> Result<String, JsValue> {
+    let inputs: Vec<rgb_lib_wasm::wallet::presigned::PresignedInput> =
+        serde_wasm_bindgen::from_value(inputs)
+            .map_err(|e| JsValue::from_str(&format!("Invalid inputs: {e}")))?;
+    let outputs: Vec<rgb_lib_wasm::wallet::presigned::PresignedOutput> =
+        serde_wasm_bindgen::from_value(outputs)
+            .map_err(|e| JsValue::from_str(&format!("Invalid outputs: {e}")))?;
+    rgb_lib_wasm::wallet::presigned::presigned_buy_psbt(
+        template,
+        inputs,
+        seal_script,
+        outputs,
+        seller_tx,
+    )
+    .map_err(js_err)
+}
+
+/// Check the buyer's final TX (hex) against the listing's template before broadcasting it.
+/// Returns its TXID.
+#[wasm_bindgen(js_name = "checkPresignedFinal")]
+pub fn check_presigned_final(
+    template: &str,
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
+    #[wasm_bindgen(js_name = "sealScript")] seal_script: &str,
+) -> Result<String, JsValue> {
+    rgb_lib_wasm::wallet::presigned::check_presigned_final(template, tx_hex, seal_script)
+        .map_err(js_err)
+}
+
+/// The listing's consignment (raw bytes) re-bound from the template TX to the final TX (hex).
+#[wasm_bindgen(js_name = "completePresignedConsignment")]
+pub fn complete_presigned_consignment(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: &[u8],
+    #[wasm_bindgen(js_name = "templateTxid")] template_txid: &str,
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
+) -> Result<Vec<u8>, JsValue> {
+    rgb_lib_wasm::wallet::presigned::complete_presigned_consignment(
+        consignment,
+        template_txid,
+        tx_hex,
+    )
+    .map_err(js_err)
+}
+
+/// Check a purchase consignment (raw bytes) against the final TX (hex, signed or not) before
+/// signing: it validates offline, is for `assetId` (NIA) and gives the seal exactly `amount`.
+#[wasm_bindgen(
+    js_name = "checkPresignedConsignment",
+    unchecked_return_type = "PresignedConsignmentInfo"
+)]
+pub fn check_presigned_consignment(
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: &[u8],
+    #[wasm_bindgen(js_name = "txHex")] tx_hex: &str,
+    #[wasm_bindgen(js_name = "assetId")] asset_id: &str,
+    #[wasm_bindgen(unchecked_param_type = "number | bigint | string")] amount: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "BitcoinNetwork")] network: &str,
+) -> Result<JsValue, JsValue> {
+    let amount = js_to_amount(amount, "amount")?;
+    let bitcoin_network = network
+        .parse::<rgb_lib_wasm::BitcoinNetwork>()
+        .map_err(js_err)?;
+    let info = rgb_lib_wasm::wallet::presigned::check_presigned_consignment(
+        consignment,
+        tx_hex,
+        asset_id,
+        amount,
+        bitcoin_network,
+    )
+    .map_err(js_err)?;
+    to_js(&info)
+}
+
+/// The unsigned TX of a PSBT (base64), hex.
+#[wasm_bindgen(js_name = "psbtUnsignedTxHex")]
+pub fn psbt_unsigned_tx_hex(psbt: &str) -> Result<String, JsValue> {
+    rgb_lib_wasm::wallet::presigned::psbt_unsigned_tx_hex(psbt).map_err(js_err)
+}
+
+/// The signed TX of a PSBT (base64) whose inputs are all finalized, hex.
+#[wasm_bindgen(js_name = "psbtExtractTxHex")]
+pub fn psbt_extract_tx_hex(psbt: &str) -> Result<String, JsValue> {
+    rgb_lib_wasm::wallet::presigned::psbt_extract_tx_hex(psbt).map_err(js_err)
 }
 
 #[cfg(test)]

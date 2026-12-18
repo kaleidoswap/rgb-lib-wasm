@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [dev, stage, master]
+    branches: [dev, stage, master, 'ks/release/**']
   pull_request:
     branches: [dev, stage, master]
 
@@ -68,6 +68,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
       - run: cargo test --lib --features camel_case js_shape_
+      # the browser build saves wallets with this feature, which renames some fields
+      - run: cargo test --lib --features camel_case saved_send
       - run: cargo test --test rgb_lib_paths
       - run: cargo test --test docs
       - run: cargo test --no-default-features --lib
@@ -260,6 +262,12 @@ jobs:
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 600
         run: 'wasm-pack test --headless --firefox --release --lib -- test_receive::'
+
+      - name: Run pre-signed sale tests
+        if: matrix.group == 'send'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 900
+        run: wasm-pack test --headless --firefox --release --test presigned_wasm
 
       - name: Run persistence tests
         if: matrix.group == 'wallet'

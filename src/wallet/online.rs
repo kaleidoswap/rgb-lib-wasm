@@ -4,6 +4,9 @@
 
 use super::*;
 
+mod presigned_sale;
+pub use presigned_sale::{PresignedBuy, PresignedReceive};
+
 const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSchema::Ifa];
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
     [AssetSchema::Ifa, AssetSchema::Bfa];
@@ -1041,7 +1044,8 @@ pub(crate) struct ConsignmentPayment<'c> {
 pub(crate) enum ReceiveMatcher {
     Blind(SecretSeal),
     /// the script paid and the blinding of the seal, derived from the keys of both parties.
-    /// `None` (out-of-band) accepts any blinding.
+    /// `None` (out-of-band, or a pre-signed purchase whose seller made its seal before the buyer
+    /// existed) accepts any blinding.
     Witness(ScriptBuf, Option<u64>),
 }
 
@@ -1226,6 +1230,24 @@ impl Indexer {
                     .await
                     .map_err(IndexerError::from)?
                     .is_some_and(|s| s.spent && s.status.is_some_and(|ts| ts.confirmed)),
+            })
+        })
+        .await
+    }
+
+    /// The TX that spends the output at `outpoint`, and whether it is confirmed.
+    pub(crate) async fn output_spender(
+        &self,
+        outpoint: &BdkOutPoint,
+    ) -> Result<Option<(Txid, bool)>, Error> {
+        crate::abort::race(async move {
+            Ok(match self {
+                Indexer::EsploraAsync(client) => client
+                    .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                    .await
+                    .map_err(IndexerError::from)?
+                    .filter(|s| s.spent)
+                    .and_then(|s| s.txid.map(|t| (t, s.status.is_some_and(|ts| ts.confirmed)))),
             })
         })
         .await
@@ -2045,7 +2067,7 @@ impl Wallet {
     /// The outputs spent within the consignment by its known transitions. The validation checks
     /// the inputs of a known transition, and the witness TX must close their seals, so only this
     /// wallet can spend an output paying it.
-    fn known_spent_opouts(consignment: &RgbTransfer) -> BTreeSet<Opout> {
+    pub(crate) fn known_spent_opouts(consignment: &RgbTransfer) -> BTreeSet<Opout> {
         consignment
             .bundles
             .iter()
@@ -2161,7 +2183,7 @@ impl Wallet {
         })
     }
 
-    fn assignments_for_bundle(
+    pub(crate) fn assignments_for_bundle(
         &self,
         bundle: &WitnessBundle,
         vout: Option<u32>,
@@ -2980,7 +3002,10 @@ impl Wallet {
             Some(db_data.asset_transfers.clone()),
             Some(db_data.transfers.clone()),
         )?;
-        let reserved = self.get_reserved_outpoints()?;
+        // the output of an offer being cancelled can be spent (not used for change: see
+        // `get_available_allocations`)
+        let mut reserved = self.operation_reserved_outpoints()?;
+        reserved.extend(self.presigned_reserved_outpoints(true));
         unspents.retain(|u| !reserved.contains(&u.utxo.outpoint()));
 
         let input_unspents = self.get_input_unspents(&unspents)?;
@@ -5148,10 +5173,11 @@ impl Wallet {
             self.logger,
             "Refusing invalid consignment for {recipient_id}"
         );
-        // A mint has no operation on the sender proxy, and an out-of-band receive has no proxy:
-        // neither gets a NACK.
+        // A mint has no operation on the sender proxy, an out-of-band receive has no proxy and a
+        // pre-signed purchase has no sender: none gets a NACK.
         if let ReceiveMode::Proxy(data) = mode
             && !mint
+            && !self.is_presigned_receive(recipient_id)
         {
             match self
                 .sign_and_post_ack(
@@ -5772,6 +5798,48 @@ impl Wallet {
         Ok((pending.finalize(), chain_resolver))
     }
 
+    /// Validate a transfer whose witness `witness_id` is taken from the consignment and every
+    /// other witness from `history`, resolving the claims of its mints (BFA) as a receive does.
+    pub(crate) async fn validate_transfer_with_history(
+        &self,
+        consignment: &RgbTransfer,
+        witness_id: RgbTxid,
+        history: &PreFetchResolver,
+    ) -> Result<ValidConsignment<true>, Error> {
+        let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            build_ops_dag: asset_schema.supports_reject_list(),
+            ..Default::default()
+        };
+        let mut pending = consignment
+            .clone()
+            .validate_deterministic(&asset_schema.schema_rules(), &validation_config)
+            .map_err(Self::validation_error)?;
+        let claims = pending_claims(&mut pending, asset_schema)?;
+        match self._resolve_claims(&mut pending, claims.as_ref()).await? {
+            ClaimsResolution::NoClaims => {}
+            ClaimsResolution::Resolved { unconfirmed, .. } => {
+                if let Some(opid) = unconfirmed.first() {
+                    return Err(Error::MintLockNotFound {
+                        opid: opid.to_string(),
+                    });
+                }
+            }
+            ClaimsResolution::Retry(e) => return Err(e),
+        }
+        let resolver = OffchainResolverWasm {
+            witness_id: Some(witness_id),
+            consignment,
+            fallback: history,
+        };
+        pending
+            .pending()
+            .resolve_all(&resolver)
+            .map_err(Self::validation_error)?;
+        Ok(pending.finalize())
+    }
+
     /// The validated copy of a received consignment. Validate again when it is gone.
     async fn _received_valid_transfer(
         &self,
@@ -5986,6 +6054,37 @@ impl Wallet {
             .clone()
             .expect("transfer should have a recipient ID");
         debug!(self.logger, "Recipient ID: {recipient_id}");
+        let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
+
+        // a pre-signed purchase gets its consignment from the buyer's own call, never from a proxy
+        if self.is_presigned_receive(&recipient_id) {
+            let Some(consignment) = self
+                .received_consignments
+                .get(&self.get_receive_dir(&transfer))
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let recipient_seed =
+                batch_transfer
+                    .operation_secret_key
+                    .clone()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing operation secret key"),
+                    })?;
+            let data = self.presigned_receive_data(&consignment, &transfer);
+            return self
+                ._process_received_consignment_async(
+                    batch_transfer,
+                    &asset_transfer,
+                    &transfer,
+                    &ReceiveMode::Proxy(&data),
+                    &recipient_seed,
+                    &mut updated_batch_transfer,
+                )
+                .await;
+        }
+
         if transfer.uses_out_of_band_exchange() {
             debug!(self.logger, "Skipping consignment exchange out-of-band");
             return Ok(None);
@@ -5994,8 +6093,6 @@ impl Wallet {
         let tte_data = self
             .database
             .get_transfer_transport_endpoints_data(transfer.idx)?;
-
-        let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
 
         // the recipient's per-operation Ed25519 secret seed (used to derive the shared secret)
         let recipient_seed =
@@ -6766,8 +6863,14 @@ impl Wallet {
             _ => None,
         };
 
-        // An out-of-band witness seal has the blinding the sender chose.
+        // An out-of-band witness seal has the blinding the sender chose, and a pre-signed
+        // purchase has no sender: its seal was made before the buyer existed.
+        let presigned = transfer
+            .recipient_id
+            .as_deref()
+            .is_some_and(|r| self.is_presigned_receive(r));
         let blinding = match mode {
+            ReceiveMode::Proxy(_) if presigned => None,
             ReceiveMode::Proxy(data) => {
                 let Some(blinding) =
                     Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)?
@@ -7044,6 +7147,32 @@ impl Wallet {
             .values()
             .map(|a| u128::from(a.main_amount()))
             .sum();
+        // a pre-signed purchase gets exactly what it bought, on the seal output
+        if presigned
+            && (vout != Some(crate::wallet::presigned::PRESIGNED_SEAL_VOUT)
+                || receiving
+                    .values()
+                    .any(|a| !matches!(a, Assignment::Fungible(_)))
+                || transfer
+                    .requested_assignment
+                    .as_ref()
+                    .map(|a| u128::from(a.main_amount()))
+                    != Some(received_amount))
+        {
+            error!(
+                self.logger,
+                "Pre-signed purchase pays {received_amount} at {vout:?}, not what was bought"
+            );
+            return self
+                ._refuse_consignment_async(
+                    mode,
+                    transfer,
+                    recipient_seed,
+                    updated_batch_transfer,
+                    mint_known,
+                )
+                .await;
+        }
         if taken.asset_amount + received_amount > u128::from(u64::MAX) {
             error!(
                 self.logger,
@@ -7230,6 +7359,7 @@ impl Wallet {
                         // the proxy can delete the media before the mint settles: verify it now
                         if asset_transfer.asset_id.is_none()
                             && self.database.check_asset_exists(asset_id.clone()).is_err()
+                            && !presigned
                             && !self
                                 ._contract_media_verified(
                                     &runtime,
@@ -7325,15 +7455,18 @@ impl Wallet {
                 debug!(self.logger, "Receiving unknown contract...");
                 let valid_contract = valid_consignment.clone().into_valid_contract();
 
-                if !self
-                    ._contract_media_verified(
-                        &runtime,
-                        &valid_contract,
-                        asset_schema,
-                        mode,
-                        recipient_seed,
-                    )
-                    .await?
+                // a pre-signed purchase has no sender proxy to fetch the media from: the asset is
+                // taken without it
+                if !presigned
+                    && !self
+                        ._contract_media_verified(
+                            &runtime,
+                            &valid_contract,
+                            asset_schema,
+                            mode,
+                            recipient_seed,
+                        )
+                        .await?
                 {
                     return self
                         ._refuse_consignment_async(
@@ -7438,6 +7571,9 @@ impl Wallet {
             ));
         }
 
+        if presigned {
+            return self.presigned_receive_accepted(transfer, updated_batch_transfer);
+        }
         self._ack_received_consignment(
             batch_transfer,
             transfer,
@@ -8111,6 +8247,15 @@ impl Wallet {
             if tx_height > safe_height {
                 return Ok(None);
             }
+        }
+
+        if transfer
+            .recipient_id
+            .as_deref()
+            .is_some_and(|r| self.is_presigned_receive(r))
+        {
+            let mut updated: DbBatchTransferActMod = batch_transfer.clone().into();
+            return self.presigned_receive_accepted(&transfer, &mut updated);
         }
 
         let consignment_bytes = self
@@ -9169,8 +9314,11 @@ impl Wallet {
             // one is failed below once its lock has expired
             let mut expired_batch_transfers: Vec<DbBatchTransfer> = vec![];
             let mut sent_mints = vec![];
+            // a prepared PSBT operation's batch is failed by its own sweep, which first checks
+            // that the indexer has not seen its TX
+            let psbt_op_batches = self.psbt_op_prepared_batch_idxs()?;
             for t in db_data.batch_transfers.clone() {
-                if !t.is_fallible() {
+                if !t.is_fallible() || psbt_op_batches.contains(&t.idx) {
                     continue;
                 }
                 let incoming = t.incoming(&db_data.asset_transfers, &db_data.transfers)?;
@@ -9220,6 +9368,9 @@ impl Wallet {
                         ),
                     }
                 }
+            }
+            if !no_asset_only {
+                transfers_changed |= self.psbt_op_sweep_expired().await?;
             }
         }
 
@@ -14324,6 +14475,7 @@ pub(crate) mod send_end_tests {
                 }
                 WalletTransactionType::SendBtc => w.send_btc_end(online, psbt).await.map(|_| ()),
                 WalletTransactionType::Drain => w.drain_to_end(online, psbt).await.map(|_| ()),
+                WalletTransactionType::PresignedPurchase => unreachable!("not a vanilla end"),
             }
         }
         let (psbt, txid) = dummy_psbt();
@@ -14659,6 +14811,7 @@ pub(crate) mod send_end_tests {
                 }
                 WalletTransactionType::SendBtc => block_on(wallet.send_btc_end(online, psbt)),
                 WalletTransactionType::Drain => block_on(wallet.drain_to_end(online, psbt)),
+                WalletTransactionType::PresignedPurchase => unreachable!("not a vanilla end"),
             };
             let expected = match r#type {
                 WalletTransactionType::CreateUtxos => s!("1"),

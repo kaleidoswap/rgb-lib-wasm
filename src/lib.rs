@@ -248,9 +248,10 @@ use zeroize::Zeroizing;
 use crate::database::{
     DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBatchTransfer,
     DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia,
-    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTokenActMod,
-    DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod, DbTransferTransportEndpoint,
-    DbTransferTransportEndpointActMod, DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
+    DbMediaActMod, DbPendingWitnessScriptActMod, DbPsbtOp, DbPsbtOpActMod, DbReservedTxo, DbToken,
+    DbTokenActMod, DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod,
+    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
+    DbTransportEndpointActMod, DbTxo,
 };
 #[cfg(feature = "esplora")]
 use crate::database::{DbTxoActMod, DbWalletTransactionActMod};
@@ -263,7 +264,7 @@ use crate::no_wallet::validation::{
 use crate::no_wallet::{
     Outpoint, RgbBridgeLocationInfo, RgbRejectListInfo, beneficiary_from_script_buf, bundle_info,
     check_bundle_scripts, check_bundle_structure, fascia_inspection, parse_fascia,
-    script_buf_from_recipient_id,
+    script_buf_from_recipient_id, try_recipient_id_from_script_buf,
 };
 #[cfg(feature = "esplora")]
 use crate::utils::INDEXER_PARALLEL_REQUESTS;
