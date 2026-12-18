@@ -685,6 +685,7 @@ pub(crate) async fn snapshot_exists(key: &str) -> Result<bool, String> {
 mod legacy_snapshot_tests {
     use super::*;
     use crate::wallet::{AssetFilter, TransferScope, Wallet};
+    use crate::{AssetSchema, FromStr};
     use serde_json::Value;
 
     /// A wallet saved by 1.0.0-ks.9 (NIA, UDA and CFA issued, a begun send of BTC), with what it
@@ -943,6 +944,107 @@ mod legacy_snapshot_tests {
         assert!(upgrade_legacy_snapshot(&mut json));
         assert_eq!(json["db"]["next_token_idx"], 1);
         assert!(decode_snapshot(&json.to_string()).is_ok());
+    }
+
+    /// A wallet saved by 1.0.0-ks.20 (RGB 0.11.2-rc.3): an NIA and a BFA issued on the BFA schema
+    /// that rc.4 replaced.
+    const KS20_BFA: &str = include_str!("../../tests/fixtures/ks20_bfa_wallet.json");
+
+    fn open_stored(fixture: &Value) -> Wallet {
+        let snapshot = decode_stored_snapshot(&fixture["snapshot"].to_string()).unwrap();
+        let mnemonic = fixture["mnemonic"].as_str().unwrap().to_string();
+        let (wallet_data, keys) = snapshot.manifest.clone().into_parts(
+            ":memory:".to_string(),
+            Some(zeroize::Zeroizing::new(mnemonic)),
+        );
+        let mut wallet = Wallet::build(wallet_data, keys).unwrap();
+        wallet.restore_from_snapshot(snapshot).unwrap();
+        wallet
+    }
+
+    /// RGB 0.11.2-rc.4 gave BFA a new schema ID with no mapping from the old one. A wallet that
+    /// holds a BFA of the old schema still opens, lists it from its database, and takes a BFA of
+    /// the new schema.
+    #[test]
+    fn a_ks20_wallet_with_an_old_schema_bfa_opens_and_works() {
+        let fixture: Value = serde_json::from_str(KS20_BFA).unwrap();
+        let mut wallet = open_stored(&fixture);
+        let nia = fixture["nia"].as_str().unwrap().to_string();
+        let old_bfa = fixture["bfa"].as_str().unwrap().to_string();
+
+        let assets = serde_json::to_value(wallet.list_assets(vec![]).unwrap()).unwrap();
+        assert_eq!(assets, fixture["assets"]);
+        assert_eq!(
+            serde_json::to_value(wallet.get_asset_balance(nia.clone()).unwrap()).unwrap(),
+            fixture["nia_balance"]
+        );
+        assert_eq!(
+            wallet
+                .get_asset_metadata(old_bfa.clone())
+                .unwrap()
+                .asset_schema,
+            AssetSchema::Bfa
+        );
+        let old_contract = wallet
+            .rgb_runtime()
+            .unwrap()
+            .contract_wrapper::<schemata::BridgedFungibleAsset>(
+                crate::ContractId::from_str(&old_bfa).unwrap(),
+            );
+        assert!(matches!(
+            old_contract,
+            Err(crate::Error::UnknownRgbSchema { .. })
+        ));
+        assert!(matches!(
+            wallet.export_contract(old_bfa.clone()),
+            Err(crate::Error::UnknownRgbSchema { .. })
+        ));
+        assert!(wallet.export_contract(nia.clone()).is_ok());
+        assert_eq!(
+            wallet
+                .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            crate::block_on(wallet.list_unspents(None, false, true))
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let new_bfa = wallet
+            .issue_asset_bfa(
+                Some("USDT".to_string()),
+                "Tether USD".to_string(),
+                6,
+                1,
+                11155111,
+                "0xa8d97c7d454552677c9a5bdc18e30b16aeddd6e4".to_string(),
+                None,
+                false,
+                None,
+                true,
+            )
+            .unwrap()
+            .asset_id;
+        let bfa: Vec<String> = wallet
+            .list_assets(vec![AssetSchema::Bfa])
+            .unwrap()
+            .bfa
+            .unwrap()
+            .into_iter()
+            .map(|a| a.asset_id)
+            .collect();
+        assert_eq!(bfa, vec![old_bfa, new_bfa]);
+
+        // it saves, and the saved wallet opens again
+        let saved = serde_json::to_string(&wallet.snapshot().unwrap()).unwrap();
+        let mut reopened = fixture.clone();
+        reopened["snapshot"] = serde_json::from_str(&saved).unwrap();
+        let wallet = open_stored(&reopened);
+        assert_eq!(wallet.list_assets(vec![]).unwrap().bfa.unwrap().len(), 2);
     }
 
     // The save after a load finds the old snapshot under the same key.
