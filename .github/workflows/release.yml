@@ -150,6 +150,7 @@ jobs:
     name: Publish to npm
     needs: release
     runs-on: ubuntu-latest
+    environment: npm-release
     permissions:
       contents: read
       id-token: write
@@ -166,11 +167,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Install the npm CLI used to publish
+        run: npm install --global npm@11.21.3 --ignore-scripts --no-audit --no-fund
 
       - name: Publish
         working-directory: pkg
         run: npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
